@@ -84,10 +84,11 @@
   (with-temp-buffer
     (sekken-test-type "'git branch")
     (should (equal (sekken-word-bounds) (cons 1 (point-max)))))
-  ;; `''' はリテラルのアポストロフィなので literal は続く。
-  (with-temp-buffer
-    (sekken-test-type "'don''t stop")
-    (should (equal (sekken-word-bounds) (cons 1 (point-max))))))
+  ;; literal の中の `'' `/' は閉じずに綴りの一部なので literal は続く。
+  (dolist (roman '("'don't stop" "'git' branch" "'a/b c"))
+    (with-temp-buffer
+      (sekken-test-type roman)
+      (should (equal (sekken-word-bounds) (cons 1 (point-max)))))))
 
 (ert-deftest sekken-word/変換表のキーを完成させる空白は語を切らない ()
   ;; `z' の後の空白は全角空白のキーなので、和文の中に全角空白を打てる。
@@ -107,7 +108,7 @@
     (should (null (sekken-word-bounds)))))
 
 (ert-deftest sekken-word/literal_を閉じた後の空白は語を切る ()
-  (dolist (roman '("'git;" "'git'" "'git/" "/git"))
+  (dolist (roman '("'git;" "/git;" "/git"))
     (with-temp-buffer
       (sekken-test-type roman)
       (sekken-test-type " ")
@@ -121,7 +122,7 @@
     (sekken-test-type "neko ")
     (let ((start (point)))
       (dolist (part '("Kyouha'git branch" ";wo'check out" ";Shiz " "Ka"
-                     "'don''t stop" ";z " "/z"))
+                     "'don't stop" ";z " "/z"))
         (sekken-test-type part)
         (should (equal (sekken-word-bounds) (cons start (point)))))
       (sekken-test-type " ")

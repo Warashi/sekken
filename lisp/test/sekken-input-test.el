@@ -137,7 +137,7 @@
   (should (equal (sekken-input-pieces "Neko;") (sekken-input-pieces "Neko")))
   (should (equal (sekken-input-pieces "'git branch;")
                  [(:kind "literal" :text "git branch")]))
-  (should (equal (sekken-input-pieces "'emacs'") [(:kind "literal" :text "emacs")]))
+  (should (equal (sekken-input-pieces "'emacs;") [(:kind "literal" :text "emacs")]))
   (should (equal (sekken-input-pieces "Neko/") [(:kind "convert" :text "ねこ")]))
   ;; 接頭辞の印は残し、`お>' の見出しで引けるようにする。
   (should (equal (sekken-input-pieces "O>") [(:kind "convert" :text "お" :prefix t)]))
@@ -148,7 +148,7 @@
   (should (equal (sekken-input-pieces ">") []))
   (should (equal (sekken-input-commit "'git branch;") "git branch"))
   (should (equal (sekken-input-commit "neko'") "ねこ"))
-  (should-not (sekken-input-converts-p "'emacs'"))
+  (should-not (sekken-input-converts-p "'emacs;"))
   ;; 表示は境界が開いていることを示したまま。
   (should (equal (sekken-input-display "Neko;") "▽ねこ▽")))
 
@@ -209,8 +209,11 @@
                  [(:kind "convert" :text "きょう")
                   (:kind "abbrev" :text "GPL")
                   (:kind "convert" :text "は")]))
-  (should (equal (sekken-input-pieces "/emacs/Ha")
+  ;; `;' でだけ閉じ、中の `/' `'' は綴りの一部。
+  (should (equal (sekken-input-pieces "/emacs;Ha")
                  [(:kind "abbrev" :text "emacs") (:kind "convert" :text "は")]))
+  (should (equal (sekken-input-pieces "/emacs/Ha") [(:kind "abbrev" :text "emacs/Ha")]))
+  (should (equal (sekken-input-pieces "/emacs'Ha") [(:kind "abbrev" :text "emacs'Ha")]))
   (should (equal (sekken-input-display "/emacs;ha") "▽/emacs▽は"))
   (should (sekken-input-has-boundary-p "/emacs"))
   (should (sekken-input-ready-p "/emacs"))
@@ -223,31 +226,35 @@
                  [(:kind "convert" :text "きょうは")
                   (:kind "literal" :text "Emacs")
                   (:kind "convert" :text "を")]))
-  ;; `;' `/' `'' のどれでも閉じ、続きは変換区間になる。
-  (should (equal (sekken-input-pieces "'emacs'Ha")
+  ;; `;' でだけ閉じ、続きは変換区間になる。中の `/' `'' は綴りの一部。
+  (should (equal (sekken-input-pieces "'emacs;Ha")
                  [(:kind "literal" :text "emacs") (:kind "convert" :text "は")]))
-  (should (equal (sekken-input-pieces "'emacs/Ha")
-                 [(:kind "literal" :text "emacs") (:kind "convert" :text "は")]))
-  (should (equal (sekken-input-pieces "/emacs'Ha")
-                 [(:kind "abbrev" :text "emacs") (:kind "convert" :text "は")]))
+  (should (equal (sekken-input-pieces "'emacs'Ha") [(:kind "literal" :text "emacs'Ha")]))
+  (should (equal (sekken-input-pieces "'https://a.b/c;wo")
+                 [(:kind "literal" :text "https://a.b/c") (:kind "convert" :text "を")]))
   (should (equal (sekken-input-display "'emacs;ha") "▽'emacs▽は"))
   (should (sekken-input-has-boundary-p "'emacs"))
   (should (sekken-input-ready-p "'emacs"))
   (should-not (sekken-input-ready-p "'")))
 
-(ert-deftest sekken-input/二重の記号はどの区間でもその文字_1_つになる ()
-  (should (equal (sekken-input-pieces "'don''t") [(:kind "literal" :text "don't")]))
+(ert-deftest sekken-input/二重の記号はかなの区間でその文字_1_つになる ()
   (should (equal (sekken-input-pieces "ka''na") [(:kind "kana" :text "か'な")]))
-  (should (equal (sekken-input-display "'don''t") "▽'don't"))
   (should-not (sekken-input-has-boundary-p "ka''na"))
   ;; `/' は abbrev の入口なので、和文の中の `/' は `//' で打つ。
   (should (equal (sekken-input-pieces "a//i") [(:kind "kana" :text "あ/い")]))
   (should (equal (sekken-input-commit "Neko//Ha") "ねこ/は"))
   (should-not (sekken-input-has-boundary-p "a//i"))
-  ;; 綴りのままの区間の中でも閉じずにその文字になる。
-  (should (equal (sekken-input-pieces "'a//b") [(:kind "literal" :text "a/b")]))
+  (should (equal (sekken-input-pieces "semi;;koron") [(:kind "kana" :text "せみ;ころん")])))
+
+(ert-deftest sekken-input/綴りのままの区間では二重のセミコロンだけがその文字_1_つになる ()
   (should (equal (sekken-input-pieces "'a;;b") [(:kind "literal" :text "a;b")]))
-  (should (equal (sekken-input-pieces "/a//b") [(:kind "abbrev" :text "a/b")])))
+  (should (equal (sekken-input-pieces "'a;;;b")
+                 [(:kind "literal" :text "a;") (:kind "convert" :text "b")]))
+  (should (equal (sekken-input-pieces "'don't") [(:kind "literal" :text "don't")]))
+  (should (equal (sekken-input-display "'don't") "▽'don't"))
+  (should (equal (sekken-input-pieces "'don''t") [(:kind "literal" :text "don''t")]))
+  (should (equal (sekken-input-pieces "'a//b") [(:kind "literal" :text "a//b")]))
+  (should (equal (sekken-input-pieces "/a/b") [(:kind "abbrev" :text "a/b")])))
 
 (ert-deftest sekken-input/変換表のキーは境界の文字より長く一致する ()
   ;; `z/' は ・ のキーなので、`z' の後の `/' は abbrev の入口にならない。
@@ -258,7 +265,7 @@
   (should (equal (sekken-input-display "z//") "・▽/"))
   ;; 綴りのままの区間では表を引かない。
   (should (equal (sekken-input-pieces "'z//;ha")
-                 [(:kind "literal" :text "z/") (:kind "convert" :text "は")]))
+                 [(:kind "literal" :text "z//") (:kind "convert" :text "は")]))
   ;; 大文字はキーの一部にならない。
   (should (equal (sekken-input-display "zI") "z▽い")))
 
@@ -269,7 +276,7 @@
 
 (ert-deftest sekken-input/辞書を引く区間が無ければエンジンに送らずに文字列にする ()
   (should (equal (sekken-input-commit "kyouha'Emacs") "きょうはEmacs"))
-  (should (equal (sekken-input-commit "'don''t") "don't"))
+  (should (equal (sekken-input-commit "'don't") "don't"))
   (should (equal (sekken-input-commit "neko") "ねこ")))
 
 (ert-deftest sekken-input/変換する区間の有無を判定する ()
@@ -345,10 +352,13 @@ TEXT は空白や `:' を含みうるので、最初の `:' だけで切る。"
 
 (ert-deftest sekken-input/綴りのままの区間は_1_文字を_1_単位にする ()
   (should (equal (sekken-input-test--shrink "'git") "'gi"))
+  (should (equal (sekken-input-test--shrink "'a''") "'a'"))
+  (should (equal (sekken-input-test--shrink "/a//") "/a/"))
   (should (equal (sekken-input-test--shrink "/kyou") "/kyo")))
 
 (ert-deftest sekken-input/二重の境界の文字は_2_文字を_1_単位にする ()
-  (should (equal (sekken-input-test--shrink "'don''") "'don"))
+  (should (equal (sekken-input-test--shrink "ka''") "ka"))
+  (should (equal (sekken-input-test--shrink "'a;;") "'a"))
   (should (equal (sekken-input-test--shrink "Neko;;") "Neko")))
 
 (ert-deftest sekken-input/Rust_と共通の_fixture_と一致する ()

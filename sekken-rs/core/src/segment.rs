@@ -1,7 +1,7 @@
 //! 大文字境界による入力の分割。
 //!
 //! 境界は大文字と `;` のほか、abbrev 区間を開く `/`、綴りをそのまま出す literal 区間を
-//! 開く `'`、接頭辞・接尾辞の印になる `>`。
+//! 開く `'`、接頭辞・接尾辞の印になる `>`。abbrev と literal の区間は `;` でだけ閉じる。
 //! かなの区間では変換表のキーを境界の文字より長く一致させるので、直前までと合わせて
 //! 表のキーになる文字は境界にならない（`z/` は ・）。大文字は常に境界で、キーの一部にはならない。
 //! エディタ側（lisp/sekken-input.el）も同じ規則で分けるので、規則を変えるときは両方を直す。
@@ -46,9 +46,9 @@ impl Segment {
 /// `;` `/` `>` で開いた直後の区間に大文字や `;` が続いても、新しい区間は作らず
 /// その区間を続ける（`O>Kai` や `;o>;kai` の `かい` が `>` の印を受け取るため）。
 /// 開いた直後の `/` はその区間を abbrev に、`'` は literal にする。
-/// abbrev と literal の区間は次の `;` `/` `'` まで続き、中の大文字は境界にしない。
-/// 二重の `;` `/` `'` は、かなの区間でも綴りのままの区間でも、その文字 1 つの
-/// リテラルになる（`'don''t`）。
+/// abbrev と literal の区間は次の `;` まで続き、中の `/` `'` と大文字は綴りの一部にする。
+/// 二重の `;` はどの区間でも、二重の `/` `'` はかなの区間でだけ、その文字 1 つの
+/// リテラルになる（`'a;;b` は a;b、`ka''na` は か'な）。
 pub fn segment(table: &KanaTable, roman: &str) -> Segmented {
     let mut head = String::new();
     let mut segments: Vec<Segment> = Vec::new();
@@ -70,7 +70,7 @@ pub fn segment(table: &KanaTable, roman: &str) -> Segmented {
                 continue;
             }
         }
-        if matches!(c, ';' | '/' | '\'') && chars.peek() == Some(&c) {
+        if (c == ';' || (!in_spelled && matches!(c, '/' | '\''))) && chars.peek() == Some(&c) {
             chars.next();
             if let Some(last) = segments.last_mut() {
                 last.text.push(c);
@@ -81,7 +81,7 @@ pub fn segment(table: &KanaTable, roman: &str) -> Segmented {
             continue;
         }
         if in_spelled {
-            if c == ';' || c == '/' || c == '\'' {
+            if c == ';' {
                 in_spelled = false;
                 segments.push(Segment::convert(""));
                 fresh = true;
@@ -229,15 +229,13 @@ mod tests {
         );
         // 中の大文字は境界でなく綴りの一部。
         assert_eq!(segment("/GPL").segments, [abbrev("GPL")]);
-        // `;` か `/` で閉じ、続きは変換区間になる。
+        // `;` でだけ閉じ、続きは変換区間になる。中の `/` `'` は綴りの一部。
         assert_eq!(
             segment("/emacs;ha").segments,
             [abbrev("emacs"), Segment::convert("ha")]
         );
-        assert_eq!(
-            segment("/emacs/Ha").segments,
-            [abbrev("emacs"), Segment::convert("ha")]
-        );
+        assert_eq!(segment("/emacs/Ha").segments, [abbrev("emacs/Ha")]);
+        assert_eq!(segment("/emacs'Ha").segments, [abbrev("emacs'Ha")]);
         assert_eq!(
             segment("Kyou/emacs").segments,
             [Segment::convert("kyou"), abbrev("emacs")]
@@ -267,25 +265,16 @@ mod tests {
                 Segment::convert("wo")
             ]
         );
-        // `;` `/` `'` のどれでも閉じ、続きは変換区間になる。abbrev も `'` で閉じる。
+        // `;` でだけ閉じ、中の `/` `'` は綴りの一部。
         assert_eq!(
-            segment("'emacs'Ha").segments,
+            segment("'emacs;Ha").segments,
             [literal("emacs"), Segment::convert("ha")]
         );
+        assert_eq!(segment("'emacs'Ha").segments, [literal("emacs'Ha")]);
+        assert_eq!(segment("'emacs/Ha").segments, [literal("emacs/Ha")]);
         assert_eq!(
-            segment("'emacs/Ha").segments,
-            [literal("emacs"), Segment::convert("ha")]
-        );
-        assert_eq!(
-            segment("/emacs'Ha").segments,
-            [
-                Segment {
-                    text: "emacs".to_string(),
-                    abbrev: true,
-                    ..Segment::default()
-                },
-                Segment::convert("ha")
-            ]
+            segment("'https://a.b/c;wo").segments,
+            [literal("https://a.b/c"), Segment::convert("wo")]
         );
         // 境界の直後の `'` はその区間を literal にし、`>` の印は持たない。
         assert_eq!(segment("O>'emacs").segments[1], literal("emacs"));
@@ -293,19 +282,29 @@ mod tests {
     }
 
     #[test]
-    fn 二重の記号はどの区間でもその文字_1_つになる() {
+    fn 二重の記号はかなの区間でその文字_1_つになる() {
+        assert_eq!(segment("ka''na"), seg("ka'na", &[]));
+        assert_eq!(segment("a//i"), seg("a/i", &[]));
+        assert_eq!(segment("semi;;koron"), seg("semi;koron", &[]));
+    }
+
+    #[test]
+    fn 綴りのままの区間では二重のセミコロンだけがその文字_1_つになる() {
         let literal = |text: &str| Segment {
             text: text.to_string(),
             literal: true,
             ..Segment::default()
         };
-        assert_eq!(segment("'don''t").segments, [literal("don't")]);
-        assert_eq!(segment("ka''na"), seg("ka'na", &[]));
-        assert_eq!(segment("a//i"), seg("a/i", &[]));
-        assert_eq!(segment("'a//b").segments, [literal("a/b")]);
         assert_eq!(segment("'a;;b").segments, [literal("a;b")]);
         assert_eq!(
-            segment("/a//b").segments,
+            segment("'a;;;b").segments,
+            [literal("a;"), Segment::convert("b")]
+        );
+        assert_eq!(segment("'don't").segments, [literal("don't")]);
+        assert_eq!(segment("'don''t").segments, [literal("don''t")]);
+        assert_eq!(segment("'a//b").segments, [literal("a//b")]);
+        assert_eq!(
+            segment("/a/b").segments,
             [Segment {
                 text: "a/b".to_string(),
                 abbrev: true,
@@ -327,7 +326,7 @@ mod tests {
             }]
         );
         // 綴りのままの区間では表を引かない。
-        assert_eq!(segment("'z//;ha").segments[0].text, "z/");
+        assert_eq!(segment("'z//;ha").segments[0].text, "z//");
         // 大文字はキーの一部にならない。
         assert_eq!(segment("zH"), seg("z", &["h"]));
     }

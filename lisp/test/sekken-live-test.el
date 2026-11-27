@@ -493,7 +493,7 @@ corfu と同じく `minor-mode-overriding-map-alist' に MAP を入れる。"
   ;; 辞書を引く区間が無ければエンジンを呼ばずに置き換える。
   ;; `neko'' のように literal が開いたままなら空白でも語は続くので、ここには入らない。
   (dolist (case '(("'git branch;" . "git branch ")
-                  ("'emacs'" . "emacs ")))
+                  ("kyouha'emacs;" . "きょうはemacs ")))
     (with-temp-buffer
       (sekken-test-type (car case))
       (sekken-live-test--with-cache nil

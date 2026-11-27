@@ -11,7 +11,8 @@
 ;; 同じ分割をかなにし、区間の種類を付けた列として送る。
 ;;
 ;; 境界は大文字と `;' のほか、abbrev 区間を開く `/'、綴りをそのまま出す
-;; literal 区間を開く `'', 接頭辞・接尾辞の印になる `>'。エンジン側
+;; literal 区間を開く `'', 接頭辞・接尾辞の印になる `>'。abbrev と literal の
+;; 区間は `;' でだけ閉じる。エンジン側
 ;; （sekken-rs/core/src/segment.rs）も同じ規則で分けるので、規則を変える
 ;; ときは両方を直す。
 
@@ -33,14 +34,15 @@ HEAD は先頭の境界より前の文字列。SEGMENTS の各要素は plist �
 小文字化したローマ字（abbrev と literal なら綴りそのまま）、`/' で開いた
 区間なら :abbrev t、`'' で開いた区間なら :literal t、直後に `>' があれば
 :prefix t、直前に `>' があれば :suffix t を持つ。
-大文字と単独のセミコロンが境界。二重の `;' `/' `'' は、かなの区間でも
-綴りのままの区間でも、その文字 1 つのリテラルになる（`'don''t'）。
+大文字と単独のセミコロンが境界。二重の `;' はどの区間でも、二重の `/' `''
+はかなの区間でだけ、その文字 1 つのリテラルになる（`'a;;b' は a;b）。
 かなの区間では変換表のキーを境界の文字より長く一致させるので、直前まで
 と合わせて表のキーになる文字は境界にならない（`z/' は ・）。大文字は
 常に境界で、キーの一部にはならない。
 境界で開いた直後の大文字や `;' は新しい区間を作らず、その区間を続ける。
 開いた直後の `/' はその区間を abbrev に、`'' は literal にする。
-abbrev と literal の区間は次の `;' `/' `'' まで続き、中の大文字は境界にしない。"
+abbrev と literal の区間は次の `;' まで続き、中の `/' `'' と大文字は綴りの
+一部にする（`'don't'）。"
   (let ((reader (sekken-input-reader-create)))
     (sekken-input-read-until reader roman (length roman))
     (cons (sekken-input-reader-head reader)
@@ -78,14 +80,14 @@ abbrev と literal の区間は次の `;' `/' `'' まで続き、中の大文字
             (append-text (char-to-string char))
             (setq fresh nil
                   index (1+ index)))
-           ((and (memq char '(?\; ?/ ?'))
+           ((and (if in-spelled (eq char ?\;) (memq char '(?\; ?/ ?')))
                  (< (1+ index) (length roman))
                  (eq (aref roman (1+ index)) char))
             (append-text (char-to-string char))
             (setq fresh nil
                   index (+ index 2)))
            (in-spelled
-            (if (memq char '(?\; ?/ ?'))
+            (if (eq char ?\;)
                 (progn
                   (setq in-spelled nil)
                   (open)
@@ -124,8 +126,8 @@ abbrev と literal の区間は次の `;' `/' `'' まで続き、中の大文字
 
 (defun sekken-input--settle (segmented)
   "SEGMENTED から末尾の空の区間を落として返す。
-語の終わりの `;' `/' `'' `>' は前の区間を閉じる意図しか持たないので、
-打たなかったものとして扱う。前の区間の接頭辞の印は残す。"
+語の終わりの `;' `>' と、開いただけの `/' `'' は中身の無い区間を作るだけ
+なので、打たなかったものとして扱う。前の区間の接頭辞の印は残す。"
   (let ((segments (cdr segmented)))
     (if (and segments
              (string-empty-p (plist-get (car (last segments)) :text)))

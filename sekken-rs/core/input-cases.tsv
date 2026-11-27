@@ -22,28 +22,36 @@ Neko;;;kai	▽ねこ;▽かい	convert:ねこ;	convert:かい
 ;Kai	▽かい	convert:かい
 ;o>;kai	▽お>▽かい	convert+prefix:お	convert+suffix:かい
 
-# `'` で開いた literal 区間
+# `'` で開いた literal 区間。`;` でだけ閉じ、中の `/` `'` と大文字は綴りの一部
 'emacs	▽'emacs	literal:emacs
 Kyouha'Emacs;wo	▽きょうは▽'Emacs▽を	convert:きょうは	literal:Emacs	convert:を
 'git branch;wo	▽'git branch▽を	literal:git branch	convert:を
-'don''t	▽'don't	literal:don't
+'don't	▽'don't	literal:don't
+'don''t	▽'don''t	literal:don''t
 ka''na	か'な	kana:か'な
-'emacs'Ha	▽'emacs▽は	literal:emacs	convert:は
+'emacs;Ha	▽'emacs▽は	literal:emacs	convert:は
+'emacs'Ha	▽'emacs'Ha	literal:emacs'Ha
+'emacs/Ha	▽'emacs/Ha	literal:emacs/Ha
+'https://a.b/c;wo	▽'https://a.b/c▽を	literal:https://a.b/c	convert:を
 
-# `/` で開いた abbrev 区間
+# `/` で開いた abbrev 区間。literal と同じく `;` でだけ閉じる
 /emacs	▽/emacs	abbrev:emacs
 Kyou/GPL;ha	▽きょう▽/GPL▽は	convert:きょう	abbrev:GPL	convert:は
-/emacs/Ha	▽/emacs▽は	abbrev:emacs	convert:は
-/emacs'Ha	▽/emacs▽は	abbrev:emacs	convert:は
+/emacs;Ha	▽/emacs▽は	abbrev:emacs	convert:は
+/emacs/Ha	▽/emacs/Ha	abbrev:emacs/Ha
+/emacs'Ha	▽/emacs'Ha	abbrev:emacs'Ha
 ;/emacs	▽/emacs	abbrev:emacs
 O>/emacs	▽お>▽/emacs	convert+prefix:お	abbrev:emacs
 
-# 二重の `;` `/` `'` は、かなの区間でも綴りのままの区間でも、その文字 1 つになる
+# かなの区間では二重の `;` `/` `'` が、綴りのままの区間では二重の `;` だけが、その文字 1 つになる
 a//i	あ/い	kana:あ/い
 Neko//Ha	▽ねこ/▽は	convert:ねこ/	convert:は
-'a//b	▽'a/b	literal:a/b
-/a//b	▽/a/b	abbrev:a/b
+'a/b	▽'a/b	literal:a/b
+'a//b	▽'a//b	literal:a//b
+/a/b	▽/a/b	abbrev:a/b
 'a;;b	▽'a;b	literal:a;b
+/a;;b	▽/a;b	abbrev:a;b
+'a;;;b	▽'a;▽b	literal:a;	convert:b
 Neko;;;Kai	▽ねこ;▽かい	convert:ねこ;	convert:かい
 
 # 変換表のキーが境界の文字で終わるなら、その文字は境界でなくキーの一部（`z/` → ・）
@@ -51,7 +59,7 @@ nekoz/	ねこ・	kana:ねこ・
 Nekoz/Ha	▽ねこ・▽は	convert:ねこ・	convert:は
 Z/	▽・	convert:・
 z//	・▽/	kana:・
-'z//;ha	▽'z/▽は	literal:z/	convert:は
+'z//;ha	▽'z//▽は	literal:z//	convert:は
 
 # `>` の印
 O>Kai	▽お>▽かい	convert+prefix:お	convert+suffix:かい
@@ -80,7 +88,11 @@ Nek;	▽ねk▽	convert:ねk
 Neko/	▽ねこ▽/	convert:ねこ
 neko'	ねこ▽'	kana:ねこ
 nek'	ねk▽'	kana:ねk
-'emacs'	▽'emacs▽	literal:emacs
+'emacs;	▽'emacs▽	literal:emacs
+/emacs;	▽/emacs▽	abbrev:emacs
+# 綴りのままの区間の末尾の `'` `/` は閉じずに綴りの一部
+'emacs'	▽'emacs'	literal:emacs'
+/emacs/	▽/emacs/	abbrev:emacs/
 O>	▽お>▽	convert+prefix:お
 ;	▽
 >	▽
