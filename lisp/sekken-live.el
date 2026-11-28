@@ -52,19 +52,38 @@
   "入力中の ROMAN の (見せる文字列 . 確定する文字列)。ANALYSIS は ROMAN の解析結果。
 候補を覚えていれば 1 位候補。無ければ、覚えている先頭部分の 1 位候補に残りを
 繋ぐ。それも無ければ解析したかな。どちらの文字列も同じ選び方から導くので、
-見えているものと確定するものは境界の印の有無しか違わない。
+見えているものと確定するものは境界の印の有無しか違わない。印はどれも
+(TEXT . MARKS) から同じ設定で差す（`sekken-mark'）。
 先頭部分の残りは別の入力なので、そこだけ解析し直す。"
   (let ((candidate (car (sekken-convert-cached roman))))
     (if candidate
-        (cons candidate candidate)
+        (cons (sekken-live--show (sekken-live--marked roman candidate analysis))
+              candidate)
       (let ((base (sekken-live--base roman)))
         (if base
             (let ((rest (sekken-input-analyze
                          (substring roman (length (car base))))))
-              (cons (concat (cdr base) (plist-get rest :display))
+              (cons (sekken-live--show
+                     (sekken-mark-concat
+                      (sekken-live--marked (car base) (cdr base)
+                                           (sekken-input-analyze (car base)))
+                      (plist-get rest :marked)))
                     (concat (cdr base) (plist-get rest :commit))))
           (cons (plist-get analysis :display)
                 (plist-get analysis :commit)))))))
+
+(defun sekken-live--marked (roman candidate analysis)
+  "ROMAN の 1 位候補 CANDIDATE に区間の頭の印を付けた (TEXT . MARKS)。
+ANALYSIS は ROMAN の解析結果。印はエンジンが返したもので、閉じただけの末尾の
+区間はエンジンに送っていないので、その印を末尾に足す。"
+  (let ((tail (plist-get analysis :tail)))
+    (cons candidate
+          (append (car (sekken-convert-marks roman))
+                  (and tail (list (cons (length candidate) tail)))))))
+
+(defun sekken-live--show (marked)
+  "(TEXT . MARKS) の MARKED に設定どおりの印を差した、見せる文字列。"
+  (sekken-mark-render (car marked) (cdr marked)))
 
 (defun sekken-live--prefetch (roman analysis)
   "辞書を引く ROMAN の候補を先読みし、届いたらこのバッファの overlay を張り直す。

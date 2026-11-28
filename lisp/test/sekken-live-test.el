@@ -130,6 +130,71 @@
         (sekken-live-update)
         (should (equal (sekken-live-test--display) "猫"))))))
 
+(defun sekken-live-test--remember (entries)
+  "候補の cache を空にし、ENTRIES の (入力 候補 印) を古い順に覚えさせる。"
+  (setq sekken-convert--cache nil)
+  (pcase-dolist (`(,roman ,candidate ,marks) entries)
+    (sekken-convert--remember roman (list candidate) (list marks))))
+
+(ert-deftest sekken-live/候補の中の区間の頭に設定どおりの印を差して見せる ()
+  (pcase-dolist (`(,kinds ,scope ,display)
+                 '(((convert literal abbrev) all "▽今日▽は▽/Emacs")
+                   ((convert literal abbrev) last "今日は▽/Emacs")
+                   ((literal abbrev) all "今日は▽/Emacs")
+                   (nil all "今日はEmacs")))
+    (with-temp-buffer
+      (sekken-test-type "KyouHa/emacs")
+      (let ((sekken-mark-kinds kinds)
+            (sekken-mark-scope scope)
+            requests)
+        (sekken-live-test--with-prefetch requests
+          (sekken-live-test--remember
+           '(("KyouHa/emacs" "今日はEmacs" ((0 . convert) (2 . convert) (3 . abbrev)))))
+          (sekken-live-update)
+          (should (equal (sekken-live-test--display) display)))))))
+
+(ert-deftest sekken-live/先頭部分の候補に繋いだ残りも同じ設定で印を差す ()
+  ;; 範囲は繋いだ全体で選ぶので、last なら残りの最後の区間だけに差す。
+  (pcase-dolist (`(,scope ,display)
+                 '((all "▽今日▽は")
+                   (last "今日▽は")))
+    (with-temp-buffer
+      (sekken-test-type "KyouHa")
+      (let ((sekken-mark-scope scope)
+            requests)
+        (sekken-live-test--with-prefetch requests
+          (sekken-live-test--remember '(("Kyou" "今日" ((0 . convert)))))
+          (sekken-live-update)
+          (should (equal (sekken-live-test--display) display)))))))
+
+(ert-deftest sekken-live/閉じただけの末尾の区間は候補の後ろに印を差す ()
+  (with-temp-buffer
+    (sekken-test-type "Neko;")
+    (let (requests)
+      (sekken-live-test--with-prefetch requests
+        (sekken-live-test--remember '(("Neko;" "猫" ((0 . convert)))))
+        (sekken-live-update)
+        (should (equal (sekken-live-test--display) "▽猫▽")))))
+  ;; 先頭部分が閉じただけの区間で終わっていれば、繋いだ残りの前に差す。
+  (with-temp-buffer
+    (sekken-test-type "Neko;g")
+    (let (requests)
+      (sekken-live-test--with-prefetch requests
+        (sekken-live-test--remember '(("Neko;" "猫" ((0 . convert)))))
+        (sekken-live-update)
+        (should (equal (sekken-live-test--display) "▽猫▽g"))))))
+
+(ert-deftest sekken-live/印を差した候補で確定しても印はバッファに入らない ()
+  (with-temp-buffer
+    (sekken-test-type "KyouHa/emacs")
+    (sekken-live-test--with-cache nil
+      (sekken-live-test--remember
+       '(("KyouHa/emacs" "今日はEmacs" ((0 . convert) (2 . convert) (3 . abbrev)))))
+      (sekken-live-update)
+      (should (equal (sekken-live-test--display) "▽今日▽は▽/Emacs"))
+      (sekken-live-test--command #'newline (insert "\n")))
+    (should (equal (buffer-string) "今日はEmacs\n"))))
+
 (ert-deftest sekken-live/辞書を引く区間の無い語は先読みせずかなを見せる ()
   (dolist (case '(("kyouha" . "きょうは")
                   ("kyouha'Emacs" . "きょうは▽'Emacs")
@@ -174,7 +239,7 @@
   "候補の cache を CACHE にし、エンジンを呼ばない状態で BODY を実行する。"
   (declare (indent 1))
   `(cl-letf (((symbol-function 'sekken-convert-prefetch) #'ignore)
-             ((symbol-function 'sekken-server-henkan)
+             ((symbol-function 'sekken-server-henkan-marked)
               (lambda (&rest _) (error "エンジンを呼んではいけない"))))
      (setq sekken-convert--cache ,cache)
      ,@body))

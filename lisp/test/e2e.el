@@ -64,11 +64,15 @@
       (let ((display (overlay-get sekken-overlay--overlay 'display)))
         (unless (equal display "▽いい▽てんきですね。")
           (error "e2e: 候補が届く前の overlay が %S" display)))
-      ;; 先読みの返事を待つと overlay が 1 位候補になる。
+      ;; 先読みの返事を待つと overlay が、区間の頭に印を差した 1 位候補になる。
       (e2e-wait-candidates "IiTenkidesune.")
-      (let ((display (overlay-get sekken-overlay--overlay 'display)))
-        (unless (equal display (car (sekken-convert-cached "IiTenkidesune.")))
-          (error "e2e: 候補が届いた後の overlay が %S" display)))
+      (let ((display (overlay-get sekken-overlay--overlay 'display))
+            (candidate (car (sekken-convert-cached "IiTenkidesune.")))
+            (marks (car (sekken-convert-marks "IiTenkidesune."))))
+        (unless (and (equal (car (car marks)) 0)
+                     (equal display (sekken-mark-render candidate marks))
+                     (string-prefix-p "▽" display))
+          (error "e2e: 候補が届いた後の overlay が %S（印 %S）" display marks)))
       (let ((completion-in-region-function
              (lambda (start end table &optional _pred)
                (let ((cands (all-completions (buffer-substring start end) table)))
