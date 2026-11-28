@@ -44,6 +44,13 @@
   (should (equal (sekken-mark-concat '("猫" (0 . convert)) '("が" (0 . convert)))
                  '("猫が" (0 . convert) (1 . convert)))))
 
+(ert-deftest sekken-mark/部分をつないで各部分の頭に印を置く ()
+  (should (equal (sekken-mark-join '(("きょう" . kana) ("は" . convert) ("emacs" . abbrev)))
+                 '("きょうはemacs" (0 . kana) (3 . convert) (4 . abbrev))))
+  (should (equal (sekken-mark-join '(("" . nil) ("お>" . convert)))
+                 '("お>" (0 . convert))))
+  (should (equal (sekken-mark-join nil) '(""))))
+
 (ert-deftest sekken-mark/エンジンの応答の印を読む ()
   (should (equal (sekken-mark-from-json [[0 "kana"] [3 "convert"]])
                  '((0 . kana) (3 . convert)))))

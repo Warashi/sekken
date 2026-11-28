@@ -57,7 +57,8 @@
 先頭部分の残りは別の入力なので、そこだけ解析し直す。"
   (let ((candidate (car (sekken-convert-cached roman))))
     (if candidate
-        (cons (sekken-live--show (sekken-live--marked roman candidate analysis))
+        (cons (sekken-live--show
+               (sekken-live--marked roman candidate (plist-get analysis :tail)))
               candidate)
       (let ((base (sekken-live--base roman)))
         (if base
@@ -65,21 +66,25 @@
                          (substring roman (length (car base))))))
               (cons (sekken-live--show
                      (sekken-mark-concat
-                      (sekken-live--marked (car base) (cdr base)
-                                           (sekken-input-analyze (car base)))
+                      (sekken-live--marked
+                       (car base) (cdr base)
+                       ;; 閉じただけの区間は境界の記号でしか終わらないので、
+                       ;; 長い先頭部分を打鍵ごとに分け直さずに済ませる。
+                       (and (memq (aref (car base) (1- (length (car base))))
+                                  '(?\; ?' ?/ ?>))
+                            (sekken-input-tail (car base))))
                       (plist-get rest :marked)))
                     (concat (cdr base) (plist-get rest :commit))))
           (cons (plist-get analysis :display)
                 (plist-get analysis :commit)))))))
 
-(defun sekken-live--marked (roman candidate analysis)
+(defun sekken-live--marked (roman candidate tail)
   "ROMAN の 1 位候補 CANDIDATE に区間の頭の印を付けた (TEXT . MARKS)。
-ANALYSIS は ROMAN の解析結果。印はエンジンが返したもので、閉じただけの末尾の
-区間はエンジンに送っていないので、その印を末尾に足す。"
-  (let ((tail (plist-get analysis :tail)))
-    (cons candidate
-          (append (car (sekken-convert-marks roman))
-                  (and tail (list (cons (length candidate) tail)))))))
+印はエンジンが返したもの。TAIL は ROMAN の閉じただけの末尾の区間の種類で、
+エンジンに送っていないので、その印を末尾に足す。"
+  (cons candidate
+        (append (car (sekken-convert-marks roman))
+                (and tail (list (cons (length candidate) tail))))))
 
 (defun sekken-live--show (marked)
   "(TEXT . MARKS) の MARKED に設定どおりの印を差した、見せる文字列。"

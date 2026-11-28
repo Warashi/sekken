@@ -33,13 +33,28 @@ all なら全区間、last なら最後の区間だけ。last は区間を種類
 
 (defun sekken-mark-render (text marks)
   "TEXT の MARKS の位置に、設定に従って区間の頭の印を差した文字列。"
-  (let ((marks (seq-filter (lambda (mark) (memq (cdr mark) sekken-mark-kinds))
-                           (if (eq sekken-mark-scope 'last) (last marks) marks))))
-    ;; 後ろから差すので、手前の印の位置はずれない。
-    (dolist (mark (reverse marks) text)
-      (setq text (concat (substring text 0 (car mark))
-                         (sekken-mark--string (cdr mark))
-                         (substring text (car mark)))))))
+  (let ((start 0)
+        parts)
+    (dolist (mark (if (eq sekken-mark-scope 'last) (last marks) marks))
+      (when (memq (cdr mark) sekken-mark-kinds)
+        (push (substring text start (car mark)) parts)
+        (push (sekken-mark--string (cdr mark)) parts)
+        (setq start (car mark))))
+    (if parts
+        (apply #'concat (nreverse (cons (substring text start) parts)))
+      text)))
+
+(defun sekken-mark-join (parts)
+  "(文字列 . 種類) の PARTS を順につなぎ、各文字列の頭に印を置いた (TEXT . MARKS)。
+種類が nil の部分は印を持たない。"
+  (let ((at 0)
+        texts marks)
+    (pcase-dolist (`(,text . ,kind) parts)
+      (when kind
+        (push (cons at kind) marks))
+      (push text texts)
+      (setq at (+ at (length text))))
+    (cons (apply #'concat (nreverse texts)) (nreverse marks))))
 
 (defun sekken-mark-concat (marked rest)
   "(TEXT . MARKS) の MARKED の後ろに REST をつなぐ。"

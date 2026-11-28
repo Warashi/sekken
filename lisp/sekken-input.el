@@ -154,14 +154,25 @@ END なら区間を終えるときの変換（`sekken-kana-roman-to-kana-end'）
   "SEGMENTED をかなにし、各区間の頭の位置と種類を付けた (TEXT . MARKS) にする。
 abbrev と literal の区間は綴りのまま、`>' は区間の後ろに文字として残す。
 閉じただけの末尾の区間も印の位置として残し、境界が開いていることを見せる。"
-  (let* ((head (sekken-kana-roman-to-kana (car segmented)))
-         (marked (cons head (unless (string-empty-p head) '((0 . kana))))))
-    (dolist (segment (cdr segmented) marked)
-      (setq marked (sekken-mark-concat
-                    marked
-                    (list (concat (sekken-input--segment-kana segment)
-                                  (and (plist-get segment :prefix) ">"))
-                          (cons 0 (sekken-input--kind segment))))))))
+  (let ((head (sekken-kana-roman-to-kana (car segmented))))
+    (sekken-mark-join
+     (cons (cons head (unless (string-empty-p head) 'kana))
+           (mapcar (lambda (segment)
+                     (cons (concat (sekken-input--segment-kana segment)
+                                   (and (plist-get segment :prefix) ">"))
+                           (sekken-input--kind segment)))
+                   (cdr segmented))))))
+
+(defun sekken-input--tail (segmented settled)
+  "SEGMENTED から SETTLED で落とした、閉じただけの末尾の区間の種類。無ければ nil。"
+  (and (not (eq settled segmented))
+       (sekken-input--kind (car (last (cdr segmented))))))
+
+(defun sekken-input-tail (roman)
+  "入力中の ROMAN の閉じただけの末尾の区間の種類。無ければ nil。
+表示も送信もしない入力の末尾だけを知りたいときに、解析を丸ごとせずに済ませる。"
+  (let ((segmented (sekken-input-segment roman)))
+    (sekken-input--tail segmented (sekken-input--settle segmented))))
 
 (defun sekken-input--pieces (settled)
   "SETTLED をエンジンに送る区間の列にする。
@@ -221,7 +232,7 @@ jsonrpc.el が JSON の配列にするようベクタで返す。"
          (marked (sekken-input--marked segmented)))
     (list :display (sekken-mark-render (car marked) (cdr marked))
           :marked marked
-          :tail (and (not (eq settled segmented)) (sekken-input--kind last))
+          :tail (sekken-input--tail segmented settled)
           :ready (and (or (and last
                                (not (string-empty-p (plist-get last :text)))
                                (equal (sekken-input--segment-kana last)
