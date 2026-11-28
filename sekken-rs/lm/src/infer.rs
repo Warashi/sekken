@@ -765,26 +765,33 @@ struct OfficialStep<'a> {
     gamma: f32,
 }
 
-/// `Official` の状態 `hs`（head_dim × d_state）の各行を進め、q との内積を `acc` に書く。
-fn official_rows(hs: &mut [f32], s: &OfficialStep, acc: &mut [f32]) {
+/// `Official` の状態 h を d_state × head_dim の並びで持つか（既定は head_dim × d_state）。
+/// h の行 pi の内積は d_state 方向の逐次の和で、d_state 方向にベクトル化すると和の順序が
+/// 変わり、僅差の候補の順が入れ替わる。x86_64 の AVX では head_dim 方向にベクトル化して
+/// 各レーンで同じ順に和を取るため、その方向に連続して並べる。h は `official_rows` だけが
+/// 読み書きし、0 で始まるので並び方を問わない。
+fn official_by_column(p: usize, n: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if s.k.len().is_multiple_of(8) && is_x86_feature_detected!("avx") {
-        // avx は上で確かめた。
-        let done = unsafe { official_rows_avx(hs, s, acc) };
-        return official_rows_from(hs, s, acc, done);
+    {
+        p.is_multiple_of(8) && n.is_multiple_of(8) && is_x86_feature_detected!("avx")
     }
-    official_rows_from(hs, s, acc, 0);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (p, n);
+        false
+    }
 }
 
-/// `official_rows` の行 `start..` を 1 要素ずつ進める。
-fn official_rows_from(hs: &mut [f32], s: &OfficialStep, acc: &mut [f32], start: usize) {
+/// `Official` の状態 `hs` の各行を進め、q との内積を `acc` に書く。並びは
+/// `official_by_column` に従う。
+fn official_rows(hs: &mut [f32], s: &OfficialStep, acc: &mut [f32]) {
+    if official_by_column(acc.len(), s.k.len()) {
+        // avx は official_by_column で確かめた。
+        #[cfg(target_arch = "x86_64")]
+        return unsafe { official_columns_avx(hs, s, acc) };
+    }
     let n = s.k.len();
-    for (pi, (hrow, a)) in hs
-        .chunks_exact_mut(n)
-        .zip(acc.iter_mut())
-        .enumerate()
-        .skip(start)
-    {
+    for (pi, (hrow, a)) in hs.chunks_exact_mut(n).zip(acc.iter_mut()).enumerate() {
         let (bx, gx) = (s.beta * s.x_prev[pi], s.gamma * s.x[pi]);
         let mut total = 0.0f32;
         for i in 0..n {
@@ -796,90 +803,36 @@ fn official_rows_from(hs: &mut [f32], s: &OfficialStep, acc: &mut [f32], start: 
     }
 }
 
-/// `official_rows` の AVX 版で、8 行ずつ進めて済んだ行数を返す。1 行の内積を d_state
-/// 方向にベクトル化すると和の順序が変わり、僅差の候補の順が入れ替わる。そこで
-/// 8 行 × 8 列の塊をレジスタの中で転置して行の方向にベクトル化し、各レーンで
-/// `official_rows_from` と同じ順に、FMA にせず積と和を別々に取る。d_state は 8 の倍数。
+/// `official_rows` の AVX 版。h は d_state × head_dim の並びで、8 行ずつ各レーンで
+/// 1 要素ずつの版と同じ順に、FMA にせず積と和を別々に取る。head_dim と d_state は
+/// 8 の倍数。
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
-fn official_rows_avx(hs: &mut [f32], s: &OfficialStep, acc: &mut [f32]) -> usize {
+fn official_columns_avx(hs: &mut [f32], s: &OfficialStep, acc: &mut [f32]) {
     use std::arch::x86_64::*;
-    let n = s.k.len();
-    let rows = acc.len().min(hs.len() / n) / 8 * 8;
+    let (p, n) = (acc.len(), s.k.len());
+    debug_assert_eq!(hs.len(), p * n);
     let av = _mm256_set1_ps(s.alpha);
-    for p0 in (0..rows).step_by(8) {
-        // 添字は rows（8 の倍数）と n（8 の倍数）に収めている。
-        let (bx, gx) = unsafe {
-            (
-                _mm256_mul_ps(
-                    _mm256_set1_ps(s.beta),
-                    _mm256_loadu_ps(s.x_prev.as_ptr().add(p0)),
-                ),
-                _mm256_mul_ps(
-                    _mm256_set1_ps(s.gamma),
-                    _mm256_loadu_ps(s.x.as_ptr().add(p0)),
-                ),
-            )
-        };
+    // 添字は p と n（どちらも 8 の倍数）に収めている。
+    let load = |v: &[f32], i: usize| unsafe { _mm256_loadu_ps(v.as_ptr().add(i)) };
+    for p0 in (0..p).step_by(8) {
+        let bx = _mm256_mul_ps(_mm256_set1_ps(s.beta), load(s.x_prev, p0));
+        let gx = _mm256_mul_ps(_mm256_set1_ps(s.gamma), load(s.x, p0));
         let mut total = _mm256_setzero_ps();
-        for i0 in (0..n).step_by(8) {
-            let at = |j: usize| (p0 + j) * n + i0;
-            let block: [__m256; 8] =
-                std::array::from_fn(|j| unsafe { _mm256_loadu_ps(hs.as_ptr().add(at(j))) });
-            let mut cols = transpose8(block);
-            for (i, h) in cols.iter_mut().enumerate() {
-                let v = _mm256_add_ps(
-                    _mm256_add_ps(
-                        _mm256_mul_ps(av, *h),
-                        _mm256_mul_ps(bx, _mm256_set1_ps(s.k_prev[i0 + i])),
-                    ),
-                    _mm256_mul_ps(gx, _mm256_set1_ps(s.k[i0 + i])),
-                );
-                total = _mm256_add_ps(total, _mm256_mul_ps(v, _mm256_set1_ps(s.q[i0 + i])));
-                *h = v;
-            }
-            for (j, r) in transpose8(cols).into_iter().enumerate() {
-                unsafe { _mm256_storeu_ps(hs.as_mut_ptr().add(at(j)), r) };
-            }
+        for i in 0..n {
+            let at = i * p + p0;
+            let v = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_mul_ps(av, load(hs, at)),
+                    _mm256_mul_ps(bx, _mm256_set1_ps(s.k_prev[i])),
+                ),
+                _mm256_mul_ps(gx, _mm256_set1_ps(s.k[i])),
+            );
+            unsafe { _mm256_storeu_ps(hs.as_mut_ptr().add(at), v) };
+            total = _mm256_add_ps(total, _mm256_mul_ps(v, _mm256_set1_ps(s.q[i])));
         }
         unsafe { _mm256_storeu_ps(acc.as_mut_ptr().add(p0), total) };
     }
-    rows
-}
-
-/// 8 × 8 の転置。`r[j]` のレーン i を戻り値の `[i]` のレーン j に置く。
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx")]
-fn transpose8(r: [std::arch::x86_64::__m256; 8]) -> [std::arch::x86_64::__m256; 8] {
-    use std::arch::x86_64::*;
-    let t: [__m256; 8] = std::array::from_fn(|j| {
-        let (a, b) = (r[j / 2 * 2], r[j / 2 * 2 + 1]);
-        if j % 2 == 0 {
-            _mm256_unpacklo_ps(a, b)
-        } else {
-            _mm256_unpackhi_ps(a, b)
-        }
-    });
-    // t[0]: r0r1 の 0 1 / 4 5、t[1]: 2 3 / 6 7、t[2]・t[3] は r2r3、以下同じ。
-    let u = [
-        _mm256_shuffle_ps::<0x44>(t[0], t[2]),
-        _mm256_shuffle_ps::<0xEE>(t[0], t[2]),
-        _mm256_shuffle_ps::<0x44>(t[1], t[3]),
-        _mm256_shuffle_ps::<0xEE>(t[1], t[3]),
-        _mm256_shuffle_ps::<0x44>(t[4], t[6]),
-        _mm256_shuffle_ps::<0xEE>(t[4], t[6]),
-        _mm256_shuffle_ps::<0x44>(t[5], t[7]),
-        _mm256_shuffle_ps::<0xEE>(t[5], t[7]),
-    ];
-    // u[0..4] は r0..r3 の列 0..3 / 4..7、u[4..8] は r4..r7 の同じ列。
-    std::array::from_fn(|i| {
-        let (lo, hi) = (u[i % 4], u[4 + i % 4]);
-        if i < 4 {
-            _mm256_permute2f128_ps::<0x20>(lo, hi)
-        } else {
-            _mm256_permute2f128_ps::<0x31>(lo, hi)
-        }
-    })
 }
 
 /// 状態の 1 行（d_state 個）を 1 位置進め、C との内積を返す。
@@ -1308,9 +1261,9 @@ mod tests {
 
     #[test]
     fn 公式の状態の行は式どおりの順で進み内積を返す() {
-        // SIMD で 8 行ずつ進める形と端数の行、d_state が 8 の倍数でない形を含める。
+        // SIMD で進める形（8 の倍数）と、head_dim・d_state が 8 の倍数でない形を含める。
         // 和の順が変わると僅差の候補が入れ替わるので、値は完全に一致させる。
-        for (p, n) in [(13, 32), (8, 16), (5, 6)] {
+        for (p, n) in [(13, 32), (24, 16), (64, 32), (8, 6)] {
             let v = |len: usize, seed: u32| -> Vec<f32> {
                 (0..len as u32)
                     .map(|i| ((i * 37 + seed * 11) % 23) as f32 / 23.0 - 0.5)
@@ -1341,8 +1294,21 @@ mod tests {
                 beta,
                 gamma,
             };
+            // 状態は official_by_column の並びで渡し、行優先に戻して比べる。
+            let by_column = official_by_column(p, n);
+            let swap = |h: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+                (0..rows * cols)
+                    .map(|j| h[(j % rows) * cols + j / rows])
+                    .collect()
+            };
+            if by_column {
+                hs = swap(&hs, p, n);
+            }
             let mut got = vec![0.0f32; p];
             official_rows(&mut hs, &step, &mut got);
+            if by_column {
+                hs = swap(&hs, n, p);
+            }
             assert_eq!(hs, want_h, "{p}x{n}");
             assert_eq!(got, want, "{p}x{n}");
         }
