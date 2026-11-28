@@ -6,7 +6,6 @@
 //! dot product 命令（SDOT）は 1 命令で int8 の積和を f32 の FMA の 4 倍こなすので、
 //! 同じ時間で大きなモデルを読めるようにするために使う。漸化式と正規化は f32 のまま。
 //!
-//! SDOT の intrinsic（`vdotq_s32`）は安定版の Rust でまだ使えないので inline asm で書く。
 //! x86_64 では AVX-512 VNNI と AVX-VNNI の `vpdpbusd`（符号なし 8 bit × 符号付き 8 bit）を使い、
 //! 入力に 128 を足して符号なしにした分を、重みの行の和 × 128 で差し引く。どれも実行時に
 //! 命令があるかを確かめる（`kernel`）。どれも無い CPU では int32 に広げた内積に落ちるが、
@@ -405,15 +404,7 @@ mod sdot {
             for r in 0..R {
                 let xv = unsafe { vld1q_s8(xs[r].as_ptr().add(i)) };
                 for c in 0..C {
-                    unsafe {
-                        std::arch::asm!(
-                            "sdot {acc:v}.4s, {x:v}.16b, {w:v}.16b",
-                            acc = inout(vreg) acc[r][c],
-                            x = in(vreg) xv,
-                            w = in(vreg) wv[c],
-                            options(pure, nomem, nostack),
-                        );
-                    }
+                    acc[r][c] = vdotq_s32(acc[r][c], xv, wv[c]);
                 }
             }
         }
