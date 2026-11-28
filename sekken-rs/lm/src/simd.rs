@@ -1,9 +1,11 @@
 //! 採点経路の要素演算。exp を含む演算は libm を 1 要素ずつ呼ぶと
 //! 1 要素 20 サイクルほどかかり、行数 24 の forward で行列積の 1/3 に
-//! 相当した。NEON では 4 要素まとめて多項式で exp を求める。
+//! 相当した。NEON では 4 要素、x86_64 の AVX2 と FMA では 8 要素まとめて
+//! 多項式で exp を求める。
 //!
 //! exp は Cephes の expf と同じ範囲縮小と 6 次多項式で、誤差は数 ulp。
-//! NEON の無い環境は libm のままなので、環境によって最下位の桁が違いうる。
+//! どちらも無い環境は libm のままなので、環境によって最下位の桁が違いうる。
+//! sin・cos の多項式は NEON だけで、x86_64 は libm のまま。
 
 /// `g[i] = silu(g[i]) * u[i]`。
 pub fn silu_mul(g: &mut [f32], u: &[f32]) {
@@ -282,8 +284,137 @@ fn sum_exp_shifted(row: &[f32], max: f32) -> f32 {
     total
 }
 
+/// x86_64 の AVX2 と FMA の exp。式は `neon` と同じ。
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    /// AVX2 と FMA があるか。無い CPU では libm を 1 要素ずつ呼ぶ。
+    pub fn available() -> bool {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+
+    /// 8 要素の exp。入力は exp が f32 に収まる範囲に丸める。
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub fn exp8(x: __m256) -> __m256 {
+        let x = _mm256_min_ps(
+            _mm256_max_ps(x, _mm256_set1_ps(-87.336_54)),
+            _mm256_set1_ps(88.376_26),
+        );
+        // n = round(x / ln2)、r = x - n ln2（ln2 を 2 つに分けて誤差を抑える）
+        let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)),
+        );
+        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_4), x);
+        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.121_944_4e-4), r);
+        // 多項式は依存の鎖を短くするため Estrin の形で評価する
+        let r2 = _mm256_mul_ps(r, r);
+        let r4 = _mm256_mul_ps(r2, r2);
+        let p01 = _mm256_fmadd_ps(_mm256_set1_ps(1.666_666_5e-1), r, _mm256_set1_ps(0.5));
+        let p23 = _mm256_fmadd_ps(
+            _mm256_set1_ps(8.333_452e-3),
+            r,
+            _mm256_set1_ps(4.166_579_6e-2),
+        );
+        let p45 = _mm256_fmadd_ps(
+            _mm256_set1_ps(1.987_569_2e-4),
+            r,
+            _mm256_set1_ps(1.398_2e-3),
+        );
+        let p = _mm256_fmadd_ps(p45, r4, _mm256_fmadd_ps(p23, r2, p01));
+        let p = _mm256_fmadd_ps(p, r2, r);
+        let p = _mm256_add_ps(p, _mm256_set1_ps(1.0));
+        // 2^n を指数部に置く
+        let e = _mm256_slli_epi32::<23>(_mm256_add_epi32(
+            _mm256_cvtps_epi32(n),
+            _mm256_set1_epi32(127),
+        ));
+        _mm256_mul_ps(p, _mm256_castsi256_ps(e))
+    }
+
+    /// 8 要素の silu。大きな負の入力は `neon::silu4` と同じく 0 にする。
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub fn silu8(x: __m256) -> __m256 {
+        let e = exp8(_mm256_sub_ps(_mm256_setzero_ps(), x));
+        let y = _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0), e));
+        let small = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(-87.0));
+        _mm256_andnot_ps(small, y)
+    }
+
+    /// 1 要素ずつの依存の鎖が長いので、4 本を並べて out-of-order に重ねる。
+    #[target_feature(enable = "avx2,fma")]
+    pub fn silu_mul(g: &mut [f32], u: &[f32]) {
+        let (g32, gr) = g.as_chunks_mut::<32>();
+        let (u32, ur) = u.as_chunks::<32>();
+        for (a, b) in g32.iter_mut().zip(u32) {
+            // a と b は 32 要素。
+            let x: [__m256; 4] =
+                std::array::from_fn(|i| unsafe { _mm256_loadu_ps(a.as_ptr().add(i * 8)) });
+            for (i, x) in x.into_iter().enumerate() {
+                unsafe {
+                    let v = _mm256_mul_ps(silu8(x), _mm256_loadu_ps(b.as_ptr().add(i * 8)));
+                    _mm256_storeu_ps(a.as_mut_ptr().add(i * 8), v);
+                }
+            }
+        }
+        for (a, b) in gr.iter_mut().zip(ur) {
+            *a = super::silu(*a) * b;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub fn mul_silu(dst: &mut [f32], s: &[f32], z: &[f32]) {
+        let (d32, dr) = dst.as_chunks_mut::<32>();
+        let (s32, sr) = s.as_chunks::<32>();
+        let (z32, zr) = z.as_chunks::<32>();
+        for ((d, a), b) in d32.iter_mut().zip(s32).zip(z32) {
+            // d、a、b は 32 要素。
+            let x: [__m256; 4] =
+                std::array::from_fn(|i| unsafe { _mm256_loadu_ps(b.as_ptr().add(i * 8)) });
+            for (i, x) in x.into_iter().enumerate() {
+                unsafe {
+                    let v = _mm256_mul_ps(_mm256_loadu_ps(a.as_ptr().add(i * 8)), silu8(x));
+                    _mm256_storeu_ps(d.as_mut_ptr().add(i * 8), v);
+                }
+            }
+        }
+        for ((d, a), b) in dr.iter_mut().zip(sr).zip(zr) {
+            *d = a * super::silu(*b);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub fn sum_exp_shifted(row: &[f32], max: f32) -> f32 {
+        let (r32, rr) = row.as_chunks::<32>();
+        let m = _mm256_set1_ps(max);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for v in r32 {
+            for (i, a) in acc.iter_mut().enumerate() {
+                // v は 32 要素。
+                let x = _mm256_sub_ps(unsafe { _mm256_loadu_ps(v.as_ptr().add(i * 8)) }, m);
+                *a = _mm256_add_ps(*a, exp8(x));
+            }
+        }
+        let s = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+        let mut lanes = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), s) };
+        let mut total: f32 = lanes.iter().sum();
+        for v in rr {
+            total += (v - max).exp();
+        }
+        total
+    }
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 fn silu_mul_impl(g: &mut [f32], u: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::available() {
+        // avx2 と fma は確かめた。
+        return unsafe { avx2::silu_mul(g, u) };
+    }
     for (a, b) in g.iter_mut().zip(u) {
         *a = silu(*a) * b;
     }
@@ -291,6 +422,11 @@ fn silu_mul_impl(g: &mut [f32], u: &[f32]) {
 
 #[cfg(not(target_arch = "aarch64"))]
 fn mul_silu_impl(dst: &mut [f32], s: &[f32], z: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::available() {
+        // avx2 と fma は確かめた。
+        return unsafe { avx2::mul_silu(dst, s, z) };
+    }
     for ((d, a), b) in dst.iter_mut().zip(s).zip(z) {
         *d = a * silu(*b);
     }
@@ -326,6 +462,11 @@ fn rotate_pairs_impl(
 
 #[cfg(not(target_arch = "aarch64"))]
 fn sum_exp_shifted(row: &[f32], max: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::available() {
+        // avx2 と fma は確かめた。
+        return unsafe { avx2::sum_exp_shifted(row, max) };
+    }
     row.iter().map(|v| (v - max).exp()).sum()
 }
 
