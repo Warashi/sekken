@@ -33,7 +33,7 @@ impl Index {
     fn exact_match(&self, key: &str) -> &[String] {
         self.entries
             .binary_search_by(|(entry, _)| entry.as_str().cmp(key))
-            .map_or(&[], |index| self.entries[index].1.as_slice())
+            .map_or_default(|index| self.entries[index].1.as_slice())
     }
 
     /// `key` の候補の先頭に `surface` を置く。既にあれば先頭へ動かす。

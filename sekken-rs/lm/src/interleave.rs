@@ -253,7 +253,7 @@ pub fn loss_mask(line: &[Sym]) -> Vec<bool> {
         let start = line
             .iter()
             .position(|&s| s == Sym::Output)
-            .map_or(0, |i| i + 1);
+            .map_or_default(|i| i + 1);
         return (0..line.len()).map(|i| i >= start).collect();
     }
     let mut in_output = false;

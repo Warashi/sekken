@@ -330,7 +330,6 @@ fn sum_exp_shifted(row: &[f32], max: f32) -> f32 {
 }
 
 /// `rotate_pairs` の 1 対分。
-#[allow(clippy::too_many_arguments)]
 fn rotate_pair(
     src: &[f32],
     scale: f32,

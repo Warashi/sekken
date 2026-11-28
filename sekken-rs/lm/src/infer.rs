@@ -749,7 +749,7 @@ const MAX_STATE: usize = 256;
 /// 状態の 1 行（d_state 個）を 1 位置進め、C との内積を返す。
 /// 4 個ずつの組で書いて自動ベクトル化に乗せる。d_state は偶数だが 4 の倍数とは
 /// 限らないので、余りは素朴に回す。
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn step_row(
     h: &mut [f32],
     vp: &mut [f32],
@@ -776,7 +776,7 @@ fn step_row(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn step_row4(
     h: &mut [[f32; 4]],
     vp: &mut [[f32; 4]],
@@ -819,7 +819,7 @@ fn step_row4(
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn step_row4(
     h: &mut [[f32; 4]],
     vp: &mut [[f32; 4]],

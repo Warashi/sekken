@@ -264,7 +264,7 @@ const ALIGN: usize = 32;
 const PARALLEL_MIN: usize = 1 << 23;
 
 /// 重みの行 `c0..c0 + cols` を出力の同じ列に書く。
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn chunk_q(
     kernel: Kernel,
     xq: &[i8],
