@@ -153,15 +153,15 @@ END なら区間を終えるときの変換（`sekken-kana-roman-to-kana-end'）
 (defun sekken-input--marked (segmented)
   "SEGMENTED をかなにし、各区間の頭の位置と種類を付けた (TEXT . MARKS) にする。
 abbrev と literal の区間は綴りのまま、`>' は区間の後ろに文字として残す。
-閉じただけの末尾の区間も印の位置として残し、境界が開いていることを見せる。"
-  (let ((head (sekken-kana-roman-to-kana (car segmented))))
-    (sekken-mark-join
-     (cons (cons head (unless (string-empty-p head) 'kana))
-           (mapcar (lambda (segment)
-                     (cons (concat (sekken-input--segment-kana segment)
-                                   (and (plist-get segment :prefix) ">"))
-                           (sekken-input--kind segment)))
-                   (cdr segmented))))))
+閉じただけの末尾の区間も印の位置として残し、境界が開いていることを見せる。
+先頭のかなは区間を始めないので印を持たない。"
+  (sekken-mark-join
+   (cons (cons (sekken-kana-roman-to-kana (car segmented)) nil)
+         (mapcar (lambda (segment)
+                   (cons (concat (sekken-input--segment-kana segment)
+                                 (and (plist-get segment :prefix) ">"))
+                         (sekken-input--kind segment)))
+                 (cdr segmented)))))
 
 (defun sekken-input--tail (segmented settled)
   "SEGMENTED から SETTLED で落とした、閉じただけの末尾の区間の種類。無ければ nil。"

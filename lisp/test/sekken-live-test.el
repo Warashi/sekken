@@ -167,6 +167,19 @@
           (sekken-live-update)
           (should (equal (sekken-live-test--display) display)))))))
 
+(ert-deftest sekken-live/先頭部分の候補に繋いだ区間の続きのかなは_last_の印を奪わない ()
+  (pcase-dolist (`(,cache ,roman ,display)
+                 '((((";ha" "葉" ((0 . convert)))) ";han" "▽葉n")
+                   ((("Neko;" "猫" ((0 . convert)))) "Neko;g" "猫▽g")))
+    (with-temp-buffer
+      (sekken-test-type roman)
+      (let ((sekken-mark-scope 'last)
+            requests)
+        (sekken-live-test--with-prefetch requests
+          (sekken-live-test--remember cache)
+          (sekken-live-update)
+          (should (equal (sekken-live-test--display) display)))))))
+
 (ert-deftest sekken-live/閉じただけの末尾の区間は候補の後ろに印を差す ()
   (with-temp-buffer
     (sekken-test-type "Neko;")

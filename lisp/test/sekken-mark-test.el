@@ -7,7 +7,7 @@
 (require 'sekken-mark)
 
 (defconst sekken-mark-test--marks
-  '((0 . kana) (2 . convert) (3 . abbrev) (8 . convert) (9 . literal) (12 . convert))
+  '((2 . convert) (3 . abbrev) (8 . convert) (9 . literal) (12 . convert))
   "`sekken-mark-test--text' の区間の頭。")
 
 (defconst sekken-mark-test--text "それはEmacsとvimを")
@@ -15,9 +15,6 @@
 (ert-deftest sekken-mark/既定では全区間の頭に種類の印を差す ()
   (should (equal (sekken-mark-render sekken-mark-test--text sekken-mark-test--marks)
                  "それ▽は▽/Emacs▽と▽'vim▽を")))
-
-(ert-deftest sekken-mark/かなの区間には印を差さない ()
-  (should (equal (sekken-mark-render "ねこ" '((0 . kana))) "ねこ")))
 
 (ert-deftest sekken-mark/印を差す種類を選べる ()
   (let ((sekken-mark-kinds '(literal abbrev)))
@@ -45,15 +42,15 @@
                  '("猫が" (0 . convert) (1 . convert)))))
 
 (ert-deftest sekken-mark/部分をつないで各部分の頭に印を置く ()
-  (should (equal (sekken-mark-join '(("きょう" . kana) ("は" . convert) ("emacs" . abbrev)))
-                 '("きょうはemacs" (0 . kana) (3 . convert) (4 . abbrev))))
+  (should (equal (sekken-mark-join '(("きょう" . nil) ("は" . convert) ("emacs" . abbrev)))
+                 '("きょうはemacs" (3 . convert) (4 . abbrev))))
   (should (equal (sekken-mark-join '(("" . nil) ("お>" . convert)))
                  '("お>" (0 . convert))))
   (should (equal (sekken-mark-join nil) '(""))))
 
 (ert-deftest sekken-mark/エンジンの応答の印を読む ()
-  (should (equal (sekken-mark-from-json [[0 "kana"] [3 "convert"]])
-                 '((0 . kana) (3 . convert)))))
+  (should (equal (sekken-mark-from-json [[0 "literal"] [3 "convert"]])
+                 '((0 . literal) (3 . convert)))))
 
 (provide 'sekken-mark-test)
 ;;; sekken-mark-test.el ends here

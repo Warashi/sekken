@@ -5,7 +5,7 @@
 ;;; Commentary:
 ;; 入力中の語の表示（かなでも候補でも）を (TEXT . MARKS) で持ち、見せるときだけ
 ;; 区間の頭に ▽ ▽/ ▽' を差す。MARKS は (位置 . 種類) の昇順の列で、位置は TEXT の
-;; 先頭からの文字数、種類は kana convert literal abbrev。印は見せるためのもので、
+;; 先頭からの文字数、種類は convert literal abbrev。印は見せるためのもので、
 ;; 確定する文字列には入れない。
 
 ;;; Code:
@@ -25,7 +25,7 @@ all なら全区間、last なら最後の区間だけ。last は区間を種類
   :group 'sekken)
 
 (defun sekken-mark--string (kind)
-  "種類 KIND の区間の頭に差す文字列。かなの区間は nil。"
+  "種類 KIND の区間の頭に差す文字列。"
   (pcase kind
     ('convert "▽")
     ('literal "▽'")

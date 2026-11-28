@@ -60,7 +60,7 @@
 
 (ert-deftest sekken-input/表示は区間の頭の位置と種類を持つかなから作る ()
   (should (equal (plist-get (sekken-input-analyze "kyouHa/emacs") :marked)
-                 '("きょうはemacs" (0 . kana) (3 . convert) (4 . abbrev))))
+                 '("きょうはemacs" (3 . convert) (4 . abbrev))))
   (should (equal (plist-get (sekken-input-analyze "O>Kai") :marked)
                  '("お>かい" (0 . convert) (2 . convert))))
   (should (equal (plist-get (sekken-input-analyze "") :marked) '(""))))

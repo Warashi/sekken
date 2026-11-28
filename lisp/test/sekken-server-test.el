@@ -243,11 +243,11 @@
                ;; jsonrpc.el は JSON の配列をベクタで返す。
                (lambda (&rest _)
                  '(:candidates ["今日は" "きょうは"]
-                   :marks [[[0 "convert"] [2 "convert"]] [[0 "kana"]]]))))
+                   :marks [[[0 "convert"] [2 "convert"]] [[0 "convert"]]]))))
       (should (equal (sekken-server-henkan-marked [(:kind "convert" :text "きょう")] 3)
                      '(("今日は" "きょうは")
                        ((0 . convert) (2 . convert))
-                       ((0 . kana)))))
+                       ((0 . convert)))))
       (should (equal (sekken-server-henkan [(:kind "convert" :text "きょう")] 3)
                      '("今日は" "きょうは"))))
     ;; 印を返さないエンジンでも候補は使える。
