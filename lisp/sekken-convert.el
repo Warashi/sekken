@@ -30,8 +30,14 @@
 補完テーブルは同じ文字列で何度も呼ばれ、ライブ変換は語を縮めたときに
 前に引いた語をもう一度見せる。")
 
-(defun sekken-convert--remember (roman candidates)
-  "ROMAN の候補 CANDIDATES を覚える。同じ入力の古い候補は捨てる。"
+(defvar sekken-convert--marks (make-hash-table :test #'eq :weakness 'key)
+  "`sekken-convert--cache' の候補のリストから、候補ごとの区間の頭の印へ。
+候補のリストそのものを鍵にするので、候補を捨てれば印も一緒に消える。")
+
+(defun sekken-convert--remember (roman candidates &optional marks)
+  "ROMAN の候補 CANDIDATES と候補ごとの印 MARKS を覚える。同じ入力の古い候補は捨てる。"
+  (when marks
+    (puthash candidates marks sekken-convert--marks))
   (setq sekken-convert--cache
         (seq-take (cons (cons roman candidates)
                         (assoc-delete-all roman sekken-convert--cache))
@@ -40,10 +46,10 @@
 (defun sekken-convert--candidates (roman)
   "ROMAN の変換候補。覚えている入力なら引き直さない。応答を待つ。"
   (or (sekken-convert-cached roman)
-      (let ((candidates (sekken-server-henkan (sekken-input-pieces roman)
-                                              sekken-convert-max-candidates)))
-        (sekken-convert--remember roman candidates)
-        candidates)))
+      (let ((marked (sekken-server-henkan-marked (sekken-input-pieces roman)
+                                                 sekken-convert-max-candidates)))
+        (sekken-convert--remember roman (car marked) (cdr marked))
+        (car marked))))
 
 (defun sekken-convert-forget-all ()
   "覚えている候補をすべて捨てる。辞書が変わったときに引き直すため。"
@@ -52,6 +58,11 @@
 (defun sekken-convert-cached (roman)
   "ROMAN の候補を覚えていればそのリスト。無ければ nil。"
   (cdr (assoc roman sekken-convert--cache)))
+
+(defun sekken-convert-marks (roman)
+  "ROMAN の候補と同じ順の、候補ごとの区間の頭の印（`sekken-mark'）。知らなければ nil。"
+  (let ((candidates (sekken-convert-cached roman)))
+    (and candidates (gethash candidates sekken-convert--marks))))
 
 (defvar sekken-convert--in-flight nil
   "非同期に引いている最中の入力。飛ばすのは同時に 1 本まで。")
@@ -83,9 +94,9 @@
     (condition-case err
         (sekken-server-henkan-async
          (sekken-input-pieces roman) sekken-convert-max-candidates
-         (lambda (candidates)
+         (lambda (candidates &optional marks)
            (setq sekken-convert--in-flight nil)
-           (sekken-convert--remember roman candidates)
+           (sekken-convert--remember roman candidates marks)
            ;; 溜めた入力を先に送る。NOTIFY が同じ入力を頼み直しても飛ばさない。
            (let ((wanted sekken-convert--wanted))
              (setq sekken-convert--wanted nil)

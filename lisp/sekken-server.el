@@ -10,6 +10,7 @@
 ;;; Code:
 
 (require 'jsonrpc)
+(require 'sekken-mark)
 
 (defgroup sekken nil
   "SKK 風の一括変換による日本語入力。"
@@ -190,14 +191,21 @@ nil の間はモデルの読み込み中とみなし、`sekken-server-startup-ti
     (setq sekken-server--crashes (1+ sekken-server--crashes))))
 
 (defun sekken-server--succeeded (result)
-  "変換の応答 RESULT を候補文字列のリストにし、正常応答として記録する。"
+  "変換の応答 RESULT を (候補文字列のリスト . 印のリスト) にし、正常応答として記録する。
+印のリストは候補と同じ順で、各要素は `sekken-mark' の MARKS。印を返さない
+エンジンなら nil。"
   (setq sekken-server--crashes 0
         sekken-server--warmed t)
-  (append (plist-get result :candidates) nil))
+  (cons (append (plist-get result :candidates) nil)
+        (mapcar #'sekken-mark-from-json (plist-get result :marks))))
 
 (defun sekken-server-henkan (pieces top)
   "PIECES を変換し、候補文字列のリストを最大 TOP 個返す。
 PIECES は `sekken-input-pieces' が返す、種類付きのかな区間のベクタ。"
+  (car (sekken-server-henkan-marked pieces top)))
+
+(defun sekken-server-henkan-marked (pieces top)
+  "`sekken-server-henkan' の候補と、候補ごとの区間の頭の印の (候補 . 印) を返す。"
   (condition-case err
       (sekken-server--succeeded
        (jsonrpc-request
@@ -212,7 +220,8 @@ PIECES は `sekken-input-pieces' が返す、種類付きのかな区間のベ�
      (signal (car err) (cdr err)))))
 
 (defun sekken-server-henkan-async (pieces top on-success &optional on-failure)
-  "PIECES を非同期に変換し、候補文字列のリスト（最大 TOP 個）を ON-SUCCESS に渡す。
+  "PIECES を非同期に変換し、候補文字列のリスト（最大 TOP 個）と印を ON-SUCCESS に渡す。
+印は `sekken-server-henkan-marked' の cdr と同じ。
 失敗とタイムアウトは `sekken-server-henkan' と同じく異常終了として数え、
 ON-FAILURE があれば引数なしで呼ぶ。接続の起動に失敗すればその場でエラーを投げる。"
   (jsonrpc-async-request
@@ -220,7 +229,8 @@ ON-FAILURE があれば引数なしで呼ぶ。接続の起動に失敗すれば
    (list :pieces pieces :top top)
    :timeout (sekken-server--henkan-timeout)
    :success-fn (lambda (result)
-                 (funcall on-success (sekken-server--succeeded result)))
+                 (let ((marked (sekken-server--succeeded result)))
+                   (funcall on-success (car marked) (cdr marked))))
    :error-fn (lambda (err)
                (sekken-server--count-crash (plist-get err :code))
                (when on-failure (funcall on-failure)))

@@ -11,8 +11,8 @@
 (defmacro sekken-convert-test--with-engine (candidates &rest body)
   "エンジン呼び出しを CANDIDATES を返す偽物に差し替えて BODY を実行する。"
   (declare (indent 1))
-  `(cl-letf (((symbol-function 'sekken-server-henkan)
-              (lambda (_input _top) ,candidates)))
+  `(cl-letf (((symbol-function 'sekken-server-henkan-marked)
+              (lambda (_input _top) (list ,candidates))))
      (setq sekken-convert--cache nil)
      ,@body))
 
@@ -259,6 +259,23 @@ REQUESTS の各要素は (PIECES . ON-SUCCESS)。返事は呼び出し側が ON-
       (funcall (cdr (car requests)) '("猫" "ねこ"))
       (should notified)
       (should (equal (sekken-convert-cached "Neko") '("猫" "ねこ"))))))
+
+(ert-deftest sekken-convert/候補と一緒に区間の頭の印を覚える ()
+  (let (requests)
+    (sekken-convert-test--with-async-engine requests
+      (sekken-convert-prefetch "Neko" #'ignore)
+      (funcall (cdr (car requests)) '("猫" "ねこ") '(((0 . convert)) ((0 . convert))))
+      (should (equal (sekken-convert-marks "Neko") '(((0 . convert)) ((0 . convert)))))
+      ;; 印を返さないエンジンや、印を知らずに覚えた候補は印を持たない。
+      (sekken-convert-prefetch "Ne" #'ignore)
+      (funcall (cdr (car requests)) '("根"))
+      (should-not (sekken-convert-marks "Ne"))
+      (should-not (sekken-convert-marks "Inu"))))
+  (cl-letf (((symbol-function 'sekken-server-henkan-marked)
+             (lambda (_pieces _top) '(("猫") ((0 . convert))))))
+    (setq sekken-convert--cache nil)
+    (should (equal (sekken-convert--candidates "Neko") '("猫")))
+    (should (equal (sekken-convert-marks "Neko") '(((0 . convert)))))))
 
 (ert-deftest sekken-convert/複数の入力の候補を覚え_縮めた語も引ける ()
   (let (requests)
