@@ -130,9 +130,30 @@ impl QMatrix {
     /// 行 `r` と `x`（長さ k）の内積。`x` も量子化して、行列積と同じ値にする。
     pub fn dot_row(&self, r: usize, x: &[f32]) -> f32 {
         debug_assert_eq!(x.len(), self.k);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(v) = self.dot_row_vnni(r, x) {
+            return v;
+        }
         let mut q = vec![0i8; self.kp];
         let s = quantize(x, &mut q[..self.k]);
         dot_i8(&q, &self.data[r * self.kp..(r + 1) * self.kp]) as f32 * s * self.scale[r]
+    }
+
+    /// `dot_row` を行列積と同じ量子化と `vpdpbusd` で取る。VNNI が無ければ `None`。
+    #[cfg(target_arch = "x86_64")]
+    fn dot_row_vnni(&self, r: usize, x: &[f32]) -> Option<f32> {
+        let dot = match self.kernel {
+            Kernel::Avx512Vnni => vnni512::dot,
+            Kernel::AvxVnni => vnni256::dot,
+            Kernel::Portable => return None,
+        };
+        let mut q = vec![0i8; self.kp];
+        let mut s = [0.0f32];
+        quantize_rows(self.kernel, x, self.k, self.kp, &mut q, &mut s);
+        let row = &self.data[r * self.kp..(r + 1) * self.kp];
+        // 命令は `available` で CPU にあることを確かめた。
+        let acc = unsafe { dot(&q, row) } - 128 * self.sum[r];
+        Some(acc as f32 * s[0] * self.scale[r])
     }
 }
 
@@ -485,6 +506,27 @@ macro_rules! vnni_kernel {
 
             const LANES: usize = $lanes;
 
+            /// 符号なしにした入力 `a` と、並べ替える前の重みの行 `b` の内積。長さは
+            /// `LANES * 4` の倍数。
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn dot(a: &[i8], b: &[i8]) -> i32 {
+                debug_assert!(a.len() == b.len() && a.len().is_multiple_of(LANES * 4));
+                let mut acc = $zero();
+                for i in (0..a.len()).step_by(LANES * 4) {
+                    // i + LANES * 4 <= len。
+                    let (av, bv) = unsafe {
+                        (
+                            $load(a.as_ptr().add(i).cast()),
+                            $load(b.as_ptr().add(i).cast()),
+                        )
+                    };
+                    acc = $dp(acc, av, bv);
+                }
+                let mut lanes = [0i32; LANES];
+                unsafe { $store(lanes.as_mut_ptr().cast(), acc) };
+                lanes.iter().sum()
+            }
+
             #[target_feature(enable = $features)]
             pub(super) unsafe fn chunk(
                 xq: &[i8],
@@ -667,12 +709,15 @@ mod tests {
         let (m, k, n) = (3, 40, 5);
         let x = random(m * k, 3);
         let w = random(n * k, 4);
-        let q = QMatrix::new(&w, n, k);
-        let mut y = vec![0.0; m * n];
-        matmul_q(&x, m, &q, &mut y, 1);
-        for r in 0..m {
-            for c in 0..n {
-                assert_eq!(q.dot_row(c, &x[r * k..(r + 1) * k]), y[r * n + c]);
+        for kernel in available() {
+            let q = QMatrix::with_kernel(&w, n, k, kernel);
+            let mut y = vec![0.0; m * n];
+            matmul_q(&x, m, &q, &mut y, 1);
+            for r in 0..m {
+                for c in 0..n {
+                    let got = q.dot_row(c, &x[r * k..(r + 1) * k]);
+                    assert_eq!(got, y[r * n + c], "{kernel:?}");
+                }
             }
         }
     }
