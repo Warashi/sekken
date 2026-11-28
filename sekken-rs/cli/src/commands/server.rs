@@ -575,7 +575,7 @@ mod tests {
                 text: "きょう".to_string(),
                 marks: vec![Mark {
                     at: 0,
-                    kind: Kind::Kana,
+                    kind: Kind::Convert,
                 }],
             },
         ];
@@ -585,7 +585,7 @@ mod tests {
                 "candidates": ["今日はEmacs", "きょう"],
                 "marks": [
                     [[0, "convert"], [2, "convert"], [3, "abbrev"]],
-                    [[0, "kana"]],
+                    [[0, "convert"]],
                 ],
             })
         );

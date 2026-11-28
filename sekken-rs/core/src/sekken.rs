@@ -145,13 +145,15 @@ pub struct Marked {
 }
 
 impl Marked {
-    /// 区間ごとの (表層, 種類) をつなぐ。
+    /// 区間ごとの (表層, 種類) をつなぐ。先頭のかなは区間を始めないので印を持たない。
     fn join<'a>(parts: impl IntoIterator<Item = (&'a str, Kind)>) -> Marked {
         let mut text = String::new();
         let mut marks = Vec::new();
         let mut at = 0;
         for (surface, kind) in parts {
-            marks.push(Mark { at, kind });
+            if kind != Kind::Kana {
+                marks.push(Mark { at, kind });
+            }
             at += surface.chars().count();
             text.push_str(surface);
         }
@@ -430,12 +432,7 @@ mod tests {
         assert_eq!(r[0].text, "それは猫だ");
         assert_eq!(
             r[0].marks,
-            marks(&[
-                (0, Kind::Kana),
-                (2, Kind::Convert),
-                (3, Kind::Convert),
-                (4, Kind::Convert)
-            ])
+            marks(&[(2, Kind::Convert), (3, Kind::Convert), (4, Kind::Convert)])
         );
         // 位置は byte でなく文字で数える。綴りのままの区間も同じ。
         let input = Input::new(vec![
@@ -474,19 +471,11 @@ mod tests {
     fn 同音語とかなだけの候補にも区間の頭の印を付ける() {
         let input = Input::new(vec![Piece::kana("それは"), Piece::convert("かい")]);
         for m in sekken().henkan_marked(&input, 1) {
-            assert_eq!(
-                m.marks,
-                marks(&[(0, Kind::Kana), (3, Kind::Convert)]),
-                "{m:?}"
-            );
+            assert_eq!(m.marks, marks(&[(3, Kind::Convert)]), "{m:?}");
         }
         let r = sekken().henkan_marked(&roman("kyou'emacs"), 5);
         for m in &r {
-            assert_eq!(
-                m.marks,
-                marks(&[(0, Kind::Kana), (3, Kind::Literal)]),
-                "{m:?}"
-            );
+            assert_eq!(m.marks, marks(&[(3, Kind::Literal)]), "{m:?}");
         }
     }
 
