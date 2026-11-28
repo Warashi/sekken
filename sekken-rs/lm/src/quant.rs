@@ -559,8 +559,8 @@ macro_rules! vnni_kernel {
                 let mut out = [[0i32; 2 * LANES]; TILE];
                 for r in 0..R {
                     for b in 0..B {
-                        // out の行は 2 × LANES 個で、b < 2 の塊は行の中にある。
-                        unsafe { $store(out[r][b * LANES..].as_mut_ptr().cast(), acc[r][b]) };
+                        let dst = &mut out[r][b * LANES..][..LANES];
+                        unsafe { $store(dst.as_mut_ptr().cast(), acc[r][b]) };
                     }
                 }
                 out
