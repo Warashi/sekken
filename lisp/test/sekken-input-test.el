@@ -58,6 +58,29 @@
     (should-not (plist-get analysis :converts))
     (should (equal (plist-get analysis :commit) "きょうはEmacs"))))
 
+(ert-deftest sekken-input/表示は区間の頭の位置と種類を持つかなから作る ()
+  (should (equal (plist-get (sekken-input-analyze "kyouHa/emacs") :marked)
+                 '("きょうはemacs" (0 . kana) (3 . convert) (4 . abbrev))))
+  (should (equal (plist-get (sekken-input-analyze "O>Kai") :marked)
+                 '("お>かい" (0 . convert) (2 . convert))))
+  (should (equal (plist-get (sekken-input-analyze "") :marked) '(""))))
+
+(ert-deftest sekken-input/表示の印は設定で選ぶ ()
+  (let ((sekken-mark-scope 'last))
+    (should (equal (sekken-input-display "NekoGa") "ねこ▽が"))
+    (should (equal (sekken-input-display "Neko;") "ねこ▽")))
+  (let ((sekken-mark-kinds '(literal)))
+    (should (equal (sekken-input-display "Kyou'emacs") "きょう▽'emacs"))))
+
+(ert-deftest sekken-input/閉じただけの末尾の区間の種類を返す ()
+  ;; 送る区間には無いので、候補に印を差すときはエディタが足す。
+  (should (eq (plist-get (sekken-input-analyze "Neko;") :tail) 'convert))
+  (should (eq (plist-get (sekken-input-analyze "O>") :tail) 'convert))
+  (should (eq (plist-get (sekken-input-analyze "neko'") :tail) 'literal))
+  (should (eq (plist-get (sekken-input-analyze "Neko/") :tail) 'abbrev))
+  (should-not (plist-get (sekken-input-analyze "Neko") :tail))
+  (should-not (plist-get (sekken-input-analyze "'emacs'") :tail)))
+
 (ert-deftest sekken-input/確定の文字列は表示から境界の印だけを落とす ()
   (pcase-dolist (`(,roman ,display ,commit)
                  '(("Neko" "▽ねこ" "ねこ")

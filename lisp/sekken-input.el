@@ -20,6 +20,7 @@
 
 (require 'cl-lib)
 (require 'sekken-kana)
+(require 'sekken-mark)
 (require 'sekken-typo)
 (require 'subr-x)
 
@@ -143,21 +144,24 @@ END なら区間を終えるときの変換（`sekken-kana-roman-to-kana-end'）
      (end (sekken-kana-roman-to-kana-end text))
      (t (sekken-kana-roman-to-kana text)))))
 
-(defun sekken-input--display (segmented)
-  "SEGMENTED をかなにし、変換境界を ▽ で示す。
-abbrev 区間は `/'、literal 区間は `'' を付けて綴りのまま、`>' は区間の後ろに示す。
-閉じただけの末尾の区間も ▽ として残し、境界が開いていることを見せる。"
-  (concat
-   (sekken-kana-roman-to-kana (car segmented))
-   (mapconcat
-    (lambda (segment)
-      (concat
-       "▽"
-       (and (plist-get segment :abbrev) "/")
-       (and (plist-get segment :literal) "'")
-       (sekken-input--segment-kana segment)
-       (and (plist-get segment :prefix) ">")))
-    (cdr segmented) "")))
+(defun sekken-input--kind (segment)
+  "SEGMENT の種類の symbol（convert literal abbrev）。"
+  (cond ((plist-get segment :abbrev) 'abbrev)
+        ((plist-get segment :literal) 'literal)
+        (t 'convert)))
+
+(defun sekken-input--marked (segmented)
+  "SEGMENTED をかなにし、各区間の頭の位置と種類を付けた (TEXT . MARKS) にする。
+abbrev と literal の区間は綴りのまま、`>' は区間の後ろに文字として残す。
+閉じただけの末尾の区間も印の位置として残し、境界が開いていることを見せる。"
+  (let* ((head (sekken-kana-roman-to-kana (car segmented)))
+         (marked (cons head (unless (string-empty-p head) '((0 . kana))))))
+    (dolist (segment (cdr segmented) marked)
+      (setq marked (sekken-mark-concat
+                    marked
+                    (list (concat (sekken-input--segment-kana segment)
+                                  (and (plist-get segment :prefix) ">"))
+                          (cons 0 (sekken-input--kind segment))))))))
 
 (defun sekken-input--pieces (settled)
   "SETTLED をエンジンに送る区間の列にする。
@@ -176,9 +180,7 @@ jsonrpc.el が JSON の配列にするようベクタで返す。"
              (alternatives (and (not spelled)
                                 (sekken-typo-alternatives (plist-get segment :text)))))
         (push (append
-               (list :kind (cond ((plist-get segment :abbrev) "abbrev")
-                                 ((plist-get segment :literal) "literal")
-                                 (t "convert"))
+               (list :kind (symbol-name (sekken-input--kind segment))
                      :text (sekken-input--segment-kana segment t))
                (and alternatives (list :alternatives (vconcat alternatives)))
                (and (plist-get segment :prefix) '(:prefix t))
@@ -188,7 +190,7 @@ jsonrpc.el が JSON の配列にするようベクタで返す。"
 
 (defun sekken-input--commit (settled)
   "SETTLED を、候補を使わずにバッファへ入れる文字列にする。
-`sekken-input--display' と同じかなを、境界の印（▽ `/' `'' `>'）だけ落として
+`sekken-input--marked' と同じかなを、`>' と区間の頭の印だけ落として
 つなぐ。印は見せるためのもので、バッファには入れない。"
   (concat
    (sekken-kana-roman-to-kana-end (car settled))
@@ -197,8 +199,11 @@ jsonrpc.el が JSON の配列にするようベクタで返す。"
 
 (defun sekken-input-analyze (roman)
   "入力中の ROMAN を 1 度だけ解析し、表示と確定の両方に使う plist を返す。
-:display  overlay に見せる文字列。
-:ready    先読みしてよいか。最後の変換境界より後に入力があり、その末尾が
+:display  overlay に見せる文字列。:marked に設定どおりの印を差したもの。
+:marked   かなと各区間の頭の位置と種類の (TEXT . MARKS)（`sekken-mark'）。
+:tail     閉じただけの末尾の区間があればその種類。送る区間には無いので、
+          候補に印を差すときに末尾に足す。
+:ready   先読みしてよいか。最後の変換境界より後に入力があり、その末尾が
           区間を終えるときの変換を待たずに決まっているか（`;kan' の n は
           待つ）、`>' の印で送る区間が手前の語のそれと変わったとき。
 :converts 辞書を引く区間（convert か abbrev）があるか。無ければエンジンに
@@ -212,8 +217,11 @@ jsonrpc.el が JSON の配列にするようベクタで返す。"
 変換する（`nek' は「ねk」、`nekk' は「ねっk」、`neka' で「ねか」に変わる）。"
   (let* ((segmented (sekken-input-segment roman))
          (last (car (last (cdr segmented))))
-         (settled (sekken-input--settle segmented)))
-    (list :display (sekken-input--display segmented)
+         (settled (sekken-input--settle segmented))
+         (marked (sekken-input--marked segmented)))
+    (list :display (sekken-mark-render (car marked) (cdr marked))
+          :marked marked
+          :tail (and (not (eq settled segmented)) (sekken-input--kind last))
           :ready (and (or (and last
                                (not (string-empty-p (plist-get last :text)))
                                (equal (sekken-input--segment-kana last)
