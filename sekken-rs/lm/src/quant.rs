@@ -350,28 +350,27 @@ mod sdot {
         cols: usize,
         out: Out,
     ) {
-        let kp = w.kp;
         for cb in (c0..c0 + cols).step_by(TILE) {
             let nc = (c0 + cols - cb).min(TILE);
             for r0 in (0..m).step_by(TILE) {
                 let nr = (m - r0).min(TILE);
                 let acc = match (nr, nc) {
-                    (4, 4) => unsafe { tile::<4, 4>(xq, r0, w, cb, kp) },
-                    (4, 3) => unsafe { tile::<4, 3>(xq, r0, w, cb, kp) },
-                    (4, 2) => unsafe { tile::<4, 2>(xq, r0, w, cb, kp) },
-                    (4, 1) => unsafe { tile::<4, 1>(xq, r0, w, cb, kp) },
-                    (3, 4) => unsafe { tile::<3, 4>(xq, r0, w, cb, kp) },
-                    (3, 3) => unsafe { tile::<3, 3>(xq, r0, w, cb, kp) },
-                    (3, 2) => unsafe { tile::<3, 2>(xq, r0, w, cb, kp) },
-                    (3, 1) => unsafe { tile::<3, 1>(xq, r0, w, cb, kp) },
-                    (2, 4) => unsafe { tile::<2, 4>(xq, r0, w, cb, kp) },
-                    (2, 3) => unsafe { tile::<2, 3>(xq, r0, w, cb, kp) },
-                    (2, 2) => unsafe { tile::<2, 2>(xq, r0, w, cb, kp) },
-                    (2, 1) => unsafe { tile::<2, 1>(xq, r0, w, cb, kp) },
-                    (1, 4) => unsafe { tile::<1, 4>(xq, r0, w, cb, kp) },
-                    (1, 3) => unsafe { tile::<1, 3>(xq, r0, w, cb, kp) },
-                    (1, 2) => unsafe { tile::<1, 2>(xq, r0, w, cb, kp) },
-                    (1, 1) => unsafe { tile::<1, 1>(xq, r0, w, cb, kp) },
+                    (4, 4) => tile::<4, 4>(xq, r0, w, cb),
+                    (4, 3) => tile::<4, 3>(xq, r0, w, cb),
+                    (4, 2) => tile::<4, 2>(xq, r0, w, cb),
+                    (4, 1) => tile::<4, 1>(xq, r0, w, cb),
+                    (3, 4) => tile::<3, 4>(xq, r0, w, cb),
+                    (3, 3) => tile::<3, 3>(xq, r0, w, cb),
+                    (3, 2) => tile::<3, 2>(xq, r0, w, cb),
+                    (3, 1) => tile::<3, 1>(xq, r0, w, cb),
+                    (2, 4) => tile::<2, 4>(xq, r0, w, cb),
+                    (2, 3) => tile::<2, 3>(xq, r0, w, cb),
+                    (2, 2) => tile::<2, 2>(xq, r0, w, cb),
+                    (2, 1) => tile::<2, 1>(xq, r0, w, cb),
+                    (1, 4) => tile::<1, 4>(xq, r0, w, cb),
+                    (1, 3) => tile::<1, 3>(xq, r0, w, cb),
+                    (1, 2) => tile::<1, 2>(xq, r0, w, cb),
+                    (1, 1) => tile::<1, 1>(xq, r0, w, cb),
                     _ => unreachable!("tile size"),
                 };
                 for (r, row) in acc.iter().enumerate().take(nr) {
@@ -389,24 +388,24 @@ mod sdot {
 
     /// 入力の行 r0.. R 本と重みの行 c0.. C 本の int32 の内積。
     #[target_feature(enable = "dotprod")]
-    unsafe fn tile<const R: usize, const C: usize>(
+    fn tile<const R: usize, const C: usize>(
         xq: &[i8],
         r0: usize,
         w: &QMatrix,
         c0: usize,
-        kp: usize,
     ) -> [[i32; TILE]; TILE] {
-        let xs: [*const i8; R] = std::array::from_fn(|r| xq[(r0 + r) * kp..].as_ptr());
-        let ws: [*const i8; C] = std::array::from_fn(|c| w.data[(c0 + c) * kp..].as_ptr());
-        let mut out = [[0i32; TILE]; TILE];
-        // 行は kp（16 の倍数）の長さで、添字は kp を超えない。
-        unsafe {
-            let mut acc = [[vdupq_n_s32(0); C]; R];
-            for i in (0..kp).step_by(16) {
-                let wv: [int8x16_t; C] = std::array::from_fn(|c| vld1q_s8(ws[c].add(i)));
-                for r in 0..R {
-                    let xv = vld1q_s8(xs[r].add(i));
-                    for c in 0..C {
+        let kp = w.kp;
+        let xs: [&[i8]; R] = std::array::from_fn(|r| &xq[(r0 + r) * kp..][..kp]);
+        let ws: [&[i8]; C] = std::array::from_fn(|c| &w.data[(c0 + c) * kp..][..kp]);
+        let mut acc = [[vdupq_n_s32(0); C]; R];
+        for i in (0..kp).step_by(16) {
+            // 行の長さ kp は LANE の倍数なので、i..i + 16 は行の中にある。
+            let wv: [int8x16_t; C] =
+                std::array::from_fn(|c| unsafe { vld1q_s8(ws[c].as_ptr().add(i)) });
+            for r in 0..R {
+                let xv = unsafe { vld1q_s8(xs[r].as_ptr().add(i)) };
+                for c in 0..C {
+                    unsafe {
                         std::arch::asm!(
                             "sdot {acc:v}.4s, {x:v}.16b, {w:v}.16b",
                             acc = inout(vreg) acc[r][c],
@@ -417,10 +416,11 @@ mod sdot {
                     }
                 }
             }
-            for r in 0..R {
-                for c in 0..C {
-                    out[r][c] = vaddvq_s32(acc[r][c]);
-                }
+        }
+        let mut out = [[0i32; TILE]; TILE];
+        for r in 0..R {
+            for c in 0..C {
+                out[r][c] = vaddvq_s32(acc[r][c]);
             }
         }
         out
@@ -511,14 +511,14 @@ macro_rules! vnni_kernel {
                     for r0 in (0..m).step_by(TILE) {
                         let nr = (m - r0).min(TILE);
                         let acc = match (nr, blocks) {
-                            (4, 2) => unsafe { tile::<4, 2>(xq, r0, w, cb) },
-                            (3, 2) => unsafe { tile::<3, 2>(xq, r0, w, cb) },
-                            (2, 2) => unsafe { tile::<2, 2>(xq, r0, w, cb) },
-                            (1, 2) => unsafe { tile::<1, 2>(xq, r0, w, cb) },
-                            (4, 1) => unsafe { tile::<4, 1>(xq, r0, w, cb) },
-                            (3, 1) => unsafe { tile::<3, 1>(xq, r0, w, cb) },
-                            (2, 1) => unsafe { tile::<2, 1>(xq, r0, w, cb) },
-                            (1, 1) => unsafe { tile::<1, 1>(xq, r0, w, cb) },
+                            (4, 2) => tile::<4, 2>(xq, r0, w, cb),
+                            (3, 2) => tile::<3, 2>(xq, r0, w, cb),
+                            (2, 2) => tile::<2, 2>(xq, r0, w, cb),
+                            (1, 2) => tile::<1, 2>(xq, r0, w, cb),
+                            (4, 1) => tile::<4, 1>(xq, r0, w, cb),
+                            (3, 1) => tile::<3, 1>(xq, r0, w, cb),
+                            (2, 1) => tile::<2, 1>(xq, r0, w, cb),
+                            (1, 1) => tile::<1, 1>(xq, r0, w, cb),
                             _ => unreachable!("tile size"),
                         };
                         for (r, row) in acc.iter().enumerate().take(nr) {
@@ -538,7 +538,7 @@ macro_rules! vnni_kernel {
 
             /// 入力の行 r0.. R 本（符号なし）と、列 c0 から B 塊の int32 の内積（行 × 列）。
             #[target_feature(enable = $features)]
-            unsafe fn tile<const R: usize, const B: usize>(
+            fn tile<const R: usize, const B: usize>(
                 xq: &[i8],
                 r0: usize,
                 w: &QMatrix,
@@ -546,29 +546,30 @@ macro_rules! vnni_kernel {
             ) -> [[i32; 2 * LANES]; TILE] {
                 let kp = w.kp;
                 let groups = kp / 4;
-                let xs: [*const i8; R] = std::array::from_fn(|r| xq[(r0 + r) * kp..].as_ptr());
-                let ws: [*const i8; B] = std::array::from_fn(|b| {
-                    w.packed[(c0 / LANES + b) * groups * LANES * 4..].as_ptr()
-                });
-                let mut out = [[0i32; 2 * LANES]; TILE];
-                // 入力の行は kp、重みの塊は groups × LANES × 4 の長さで、添字はそれを超えない。
-                unsafe {
-                    let mut acc: [[$vec; B]; R] = [[$zero(); B]; R];
-                    for g in 0..groups {
-                        let wv: [$vec; B] =
-                            std::array::from_fn(|b| $load(ws[b].add(g * LANES * 4).cast()));
-                        for r in 0..R {
-                            let x4 = xs[r].add(g * 4).cast::<i32>().read_unaligned();
-                            let xv = $set1(x4);
-                            for b in 0..B {
-                                acc[r][b] = $dp(acc[r][b], xv, wv[b]);
-                            }
+                let block = groups * LANES * 4;
+                let xs: [&[i8]; R] = std::array::from_fn(|r| &xq[(r0 + r) * kp..][..kp]);
+                let ws: [&[i8]; B] =
+                    std::array::from_fn(|b| &w.packed[(c0 / LANES + b) * block..][..block]);
+                let mut acc: [[$vec; B]; R] = [[$zero(); B]; R];
+                // 入力の行は kp、重みの塊は block の長さで、添字はそれを超えない。
+                for g in 0..groups {
+                    let wv: [$vec; B] = std::array::from_fn(|b| unsafe {
+                        $load(ws[b].as_ptr().add(g * LANES * 4).cast())
+                    });
+                    for r in 0..R {
+                        let x4 =
+                            unsafe { xs[r].as_ptr().add(g * 4).cast::<i32>().read_unaligned() };
+                        let xv = $set1(x4);
+                        for b in 0..B {
+                            acc[r][b] = $dp(acc[r][b], xv, wv[b]);
                         }
                     }
-                    for r in 0..R {
-                        for b in 0..B {
-                            $store(out[r][b * LANES..].as_mut_ptr().cast(), acc[r][b]);
-                        }
+                }
+                let mut out = [[0i32; 2 * LANES]; TILE];
+                for r in 0..R {
+                    for b in 0..B {
+                        // out の行は 2 × LANES 個で、b < 2 の塊は行の中にある。
+                        unsafe { $store(out[r][b * LANES..].as_mut_ptr().cast(), acc[r][b]) };
                     }
                 }
                 out
