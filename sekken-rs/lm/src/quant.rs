@@ -491,6 +491,29 @@ mod avx2 {
             s
         }
     }
+
+    /// VNNI の組の int32 の内積を出力に戻す。`dst[j] = (acc[j] - 128 sum[j]) as f32 * xs *
+    /// scale[j]`（入力に足した 128 の分を引き、両方の倍率を掛ける）を 8 個ずつ取る。
+    /// 長さは 8 の倍数で、`dst` はその長さだけ書ける。
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn finish(acc: &[i32], sum: &[i32], scale: &[f32], xs: f32, dst: *mut f32) {
+        debug_assert!(acc.len().is_multiple_of(8) && sum.len() == acc.len());
+        let x = _mm256_set1_ps(xs);
+        for j in (0..acc.len()).step_by(8) {
+            // j + 8 <= acc.len() で、各配列と dst はその長さがある。
+            unsafe {
+                let a = _mm256_sub_epi32(
+                    _mm256_loadu_si256(acc.as_ptr().add(j).cast()),
+                    _mm256_slli_epi32::<7>(_mm256_loadu_si256(sum.as_ptr().add(j).cast())),
+                );
+                let v = _mm256_mul_ps(
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(a), x),
+                    _mm256_loadu_ps(scale.as_ptr().add(j)),
+                );
+                _mm256_storeu_ps(dst.add(j), v);
+            }
+        }
+    }
 }
 
 /// x86_64 の `vpdpbusd` で、入力の 4 行 × 重みの 2 塊（`LANES` 列ずつ）を取る。入力の 4 個を
@@ -554,15 +577,25 @@ macro_rules! vnni_kernel {
                             (1, 1) => tile::<1, 1>(xq, r0, w, cb),
                             _ => unreachable!("tile size"),
                         };
+                        let width = (end - cb).min(2 * LANES);
+                        let full = width / 8 * 8;
                         for (r, row) in acc.iter().enumerate().take(nr) {
-                            for (j, &a) in row.iter().enumerate().take((end - cb).min(2 * LANES)) {
+                            // 書く先は matmul_q が確かめた dst の中で、このスレッドの担当の列。
+                            let dst = unsafe { out.ptr.add((r0 + r) * out.stride + cb) };
+                            // VNNI の命令があれば AVX2 もある（`available` で確かめた）。
+                            unsafe {
+                                super::avx2::finish(
+                                    &row[..full],
+                                    &w.sum[cb..cb + full],
+                                    &w.scale[cb..cb + full],
+                                    xs[r0 + r],
+                                    dst,
+                                )
+                            };
+                            for (j, &a) in row.iter().enumerate().take(width).skip(full) {
                                 let c = cb + j;
                                 let a = a - 128 * w.sum[c];
-                                // 書く先は matmul_q が確かめた dst の中で、このスレッドの担当の列。
-                                unsafe {
-                                    *out.ptr.add((r0 + r) * out.stride + c) =
-                                        a as f32 * xs[r0 + r] * w.scale[c];
-                                }
+                                unsafe { *dst.add(j) = a as f32 * xs[r0 + r] * w.scale[c] };
                             }
                         }
                     }
