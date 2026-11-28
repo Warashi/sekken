@@ -1,5 +1,5 @@
-//! 採点経路のルーフライン計測。天井（FMA のピークと流し読みの帯域）と、
-//! 行列積・forward の実測を同じ機械で出す。
+//! 採点経路のルーフライン計測。天井（FMA のピークと流し読みの帯域。x86_64 では
+//! `vpdpbusd` の int8 のピークも）と、行列積・forward の実測を同じ機械で出す。
 //!
 //! 使い方: `cargo run --release -p sekken-lm --example roofline -- lm.zst [threads]`
 //! int8 の行列積（`Infer::int8`、aarch64 では dot product 命令）も同じ形で出す。
@@ -31,7 +31,9 @@ fn main() {
 
     peak_fma(1);
     peak_fma(threads);
-    for &mb in &[16usize, 64, 256] {
+    peak_int8(1);
+    peak_int8(threads);
+    for &mb in BANDWIDTH_MB {
         bandwidth(mb, 1);
         bandwidth(mb, threads);
     }
@@ -147,6 +149,13 @@ fn main() {
     );
 }
 
+/// 流し読みの帯域を測る配列の大きさ（MB）。キャッシュに載る大きさと載らない大きさを選ぶ。
+/// x86_64 は L3 が 16 MB ほどの CPU を見て、載る側に 8 MB を足す。
+#[cfg(not(target_arch = "x86_64"))]
+const BANDWIDTH_MB: &[usize] = &[16, 64, 256];
+#[cfg(target_arch = "x86_64")]
+const BANDWIDTH_MB: &[usize] = &[8, 16, 64, 256];
+
 fn bench(mut f: impl FnMut()) -> f64 {
     f();
     let mut best = f64::INFINITY;
@@ -191,10 +200,157 @@ fn peak_fma(threads: usize) {
     );
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// `threads` 本で `run` を同時に回し、全体の秒数と `run` の戻り値の和を返す。
+#[cfg(target_arch = "x86_64")]
+fn spawn_all(threads: usize, run: impl Fn() -> f32 + Sync) -> (f64, f32) {
+    let t = Instant::now();
+    let sink: f32 = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads).map(|_| s.spawn(&run)).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    (t.elapsed().as_secs_f64(), sink)
+}
+
+/// x86_64 は 512 bit と 256 bit の両方を測る。512 bit を 256 bit 2 回で処理する
+/// コアもあり、幅が倍でも演算の天井が倍とは限らない。
+#[cfg(target_arch = "x86_64")]
+fn peak_fma(threads: usize) {
+    use std::arch::x86_64::*;
+    let iters = 50_000_000u64;
+    if is_x86_feature_detected!("avx512f") {
+        #[target_feature(enable = "avx512f")]
+        fn run(iters: u64) -> f32 {
+            let mut acc = [_mm512_set1_ps(0.0); 16];
+            let a = _mm512_set1_ps(1.000001);
+            let b = _mm512_set1_ps(0.999999);
+            for _ in 0..iters {
+                for v in acc.iter_mut() {
+                    *v = _mm512_fmadd_ps(*v, a, b);
+                }
+            }
+            acc.iter().map(|&v| _mm512_reduce_add_ps(v)).sum()
+        }
+        // avx512f は上で確かめた。
+        let (el, sink) = spawn_all(threads, || unsafe { run(iters) });
+        print_peak(
+            "fma avx512",
+            threads,
+            iters as f64 * 16.0 * 16.0 * 2.0,
+            el,
+            sink,
+        );
+    }
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "avx2,fma")]
+        fn run(iters: u64) -> f32 {
+            // AVX2 の ymm は 16 本なので、累算器を 12 本にして a・b と合わせて載せる。
+            let mut acc = [_mm256_set1_ps(0.0); 12];
+            let a = _mm256_set1_ps(1.000001);
+            let b = _mm256_set1_ps(0.999999);
+            for _ in 0..iters {
+                for v in acc.iter_mut() {
+                    *v = _mm256_fmadd_ps(*v, a, b);
+                }
+            }
+            let mut lanes = [0.0f32; 8];
+            acc.iter()
+                .map(|&v| {
+                    // lanes は 8 要素。
+                    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
+                    lanes.iter().sum::<f32>()
+                })
+                .sum()
+        }
+        // avx2 と fma は上で確かめた。
+        let (el, sink) = spawn_all(threads, || unsafe { run(iters) });
+        print_peak(
+            "fma avx2",
+            threads,
+            iters as f64 * 12.0 * 8.0 * 2.0,
+            el,
+            sink,
+        );
+    }
+}
+
+/// レジスタだけで `vpdpbusd` を回し、int8 の積和の天井を測る。1 命令は 4 個の積と和を
+/// レーンごとに取るので、512 bit で 128 演算、256 bit で 64 演算と数える。
+#[cfg(target_arch = "x86_64")]
+fn peak_int8(threads: usize) {
+    use std::arch::x86_64::*;
+    let iters = 50_000_000u64;
+    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vnni") {
+        #[target_feature(enable = "avx512f,avx512vnni")]
+        fn run(iters: u64) -> f32 {
+            let mut acc = [_mm512_setzero_si512(); 16];
+            let a = _mm512_set1_epi8(1);
+            let b = _mm512_set1_epi8(-1);
+            for _ in 0..iters {
+                for v in acc.iter_mut() {
+                    *v = _mm512_dpbusd_epi32(*v, a, b);
+                }
+            }
+            acc.iter().map(|&v| _mm512_reduce_add_epi32(v) as f32).sum()
+        }
+        // avx512f と avx512vnni は上で確かめた。
+        let (el, sink) = spawn_all(threads, || unsafe { run(iters) });
+        print_peak(
+            "int8 avx512vnni",
+            threads,
+            iters as f64 * 16.0 * 128.0,
+            el,
+            sink,
+        );
+    }
+    if is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512vnni") {
+        #[target_feature(enable = "avx512vl,avx512vnni")]
+        fn run(iters: u64) -> f32 {
+            let mut acc = [_mm256_setzero_si256(); 16];
+            let a = _mm256_set1_epi8(1);
+            let b = _mm256_set1_epi8(-1);
+            for _ in 0..iters {
+                for v in acc.iter_mut() {
+                    *v = _mm256_dpbusd_epi32(*v, a, b);
+                }
+            }
+            let mut lanes = [0i32; 8];
+            acc.iter()
+                .map(|&v| {
+                    // lanes は 8 要素。
+                    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), v) };
+                    lanes.iter().sum::<i32>() as f32
+                })
+                .sum()
+        }
+        // avx512vl と avx512vnni は上で確かめた。
+        let (el, sink) = spawn_all(threads, || unsafe { run(iters) });
+        print_peak(
+            "int8 vnni256",
+            threads,
+            iters as f64 * 16.0 * 64.0,
+            el,
+            sink,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn print_peak(name: &str, threads: usize, ops_per_thread: f64, el: f64, sink: f32) {
+    let ops = ops_per_thread * threads as f64;
+    println!(
+        "peak {name} threads={threads}: {:.1} GOPS ({:.2} GOPS/thread, sink={sink:e})",
+        ops / el / 1e9,
+        ops / el / 1e9 / threads as f64
+    );
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn peak_fma(_threads: usize) {
     println!("peak fma: NEON の無い環境では測らない");
 }
+
+#[cfg(not(target_arch = "x86_64"))]
+fn peak_int8(_threads: usize) {}
 
 /// `mb` MB の配列を繰り返し流し読みし、帯域を測る。
 #[cfg(target_arch = "aarch64")]
@@ -232,7 +388,56 @@ fn bandwidth(mb: usize, threads: usize) {
     );
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// `mb` MB の配列を繰り返し流し読みし、帯域を測る。
+#[cfg(target_arch = "x86_64")]
+fn bandwidth(mb: usize, threads: usize) {
+    use std::arch::x86_64::*;
+    if !is_x86_feature_detected!("avx2") {
+        println!("bandwidth: AVX2 の無い環境では測らない");
+        return;
+    }
+    #[target_feature(enable = "avx2")]
+    fn sum(c: &[f32], passes: usize) -> f32 {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for _ in 0..passes {
+            let (c32, _) = c.as_chunks::<32>();
+            for blk in c32 {
+                for (j, a) in acc.iter_mut().enumerate() {
+                    // blk は 32 要素。
+                    *a = _mm256_add_ps(*a, unsafe { _mm256_loadu_ps(blk.as_ptr().add(j * 8)) });
+                }
+            }
+        }
+        let mut lanes = [0.0f32; 8];
+        acc.iter()
+            .map(|&v| {
+                // lanes は 8 要素。
+                unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
+                lanes.iter().sum::<f32>()
+            })
+            .sum()
+    }
+    let len = mb * 1_000_000 / 4;
+    let buf: Vec<f32> = (0..len).map(|i| (i % 13) as f32).collect();
+    let passes = (2000 / mb).max(4);
+    let chunk = len / threads;
+    let t = Instant::now();
+    let sink: f32 = std::thread::scope(|s| {
+        let hs: Vec<_> = buf
+            .chunks(chunk)
+            // avx2 は上で確かめた。
+            .map(|c| s.spawn(move || unsafe { sum(c, passes) }))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    let el = t.elapsed().as_secs_f64();
+    println!(
+        "bandwidth {mb}MB threads={threads}: {:.1} GB/s (sink={sink:e})",
+        (len * 4 * passes) as f64 / el / 1e9
+    );
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn bandwidth(_mb: usize, _threads: usize) {
     println!("bandwidth: NEON の無い環境では測らない");
 }
