@@ -7,6 +7,9 @@
 //! `henkan` の params は `{"pieces": [{"kind": "kana" | "convert" | "literal" | "abbrev",
 //! "text": "...", "prefix": bool, "suffix": bool}, ...], "top": n}`。エディタがローマ字を
 //! かなにし、区間の種類を決めて送る。`prefix` `suffix` は `>` の印で、省略すれば偽。
+//! 応答は `{"candidates": ["...", ...], "marks": [[[at, "kind"], ...], ...]}`。`marks` は
+//! `candidates` と同じ順で、候補の中で各区間（まとめた区間なら頭の区間）が始まる位置を
+//! 先頭からの文字数で、その区間の種類と組にして並べる。
 //!
 //! `adapt` の params は `{"pieces": [...], "sentence": "..."}`。確定した文を
 //! 言語モデルの出力層に学習させる。学習は別のスレッドでやり、応答は文を
@@ -32,6 +35,7 @@ use sekken_cli::adapt::{AdaptArgs, Adapter, Ready};
 use sekken_cli::engine::{Engine, EngineArgs};
 use sekken_cli::jsonrpc::{Request, Response, read_message, write_message};
 use sekken_core::input::{Input, Kind, Piece};
+use sekken_core::sekken::Marked;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -252,7 +256,7 @@ pub fn handle(
             };
             let top = req.params["top"].as_u64().unwrap_or(10) as usize;
             match loader.engine() {
-                Ok(engine) => Reply::ok(id, json!({ "candidates": engine.henkan(&input, top) })),
+                Ok(engine) => Reply::ok(id, henkan_result(&engine.henkan_marked(&input, top))),
                 Err(err) => Reply {
                     response: Response::err(
                         id,
@@ -408,6 +412,23 @@ fn register(engine: &mut Engine, path: &Path, yomi: &str, surface: &str) -> Resu
     Ok(())
 }
 
+/// `henkan` の応答の result。
+fn henkan_result(marked: &[Marked]) -> Value {
+    let kind = |kind: Kind| match kind {
+        Kind::Kana => "kana",
+        Kind::Convert => "convert",
+        Kind::Literal => "literal",
+        Kind::Abbrev => "abbrev",
+    };
+    json!({
+        "candidates": marked.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        "marks": marked
+            .iter()
+            .map(|m| m.marks.iter().map(|mark| json!([mark.at, kind(mark.kind)])).collect())
+            .collect::<Vec<Vec<Value>>>(),
+    })
+}
+
 /// `params.pieces` を読む。種類と文字列が揃っていなければ理由を返す。
 pub fn parse_pieces(pieces: &Value) -> Result<Input, String> {
     let Some(pieces) = pieces.as_array() else {
@@ -459,6 +480,7 @@ mod tests {
     use std::sync::mpsc;
 
     use anyhow::Context as _;
+    use sekken_core::sekken::Mark;
 
     use super::*;
 
@@ -527,6 +549,46 @@ mod tests {
         let (keep, stale) = drop_stale(batch);
         assert_eq!(keep.len(), 2);
         assert!(stale.is_empty());
+    }
+
+    #[test]
+    fn henkan_の応答は候補と同じ順に区間の頭の印を並べる() {
+        let marked = [
+            Marked {
+                text: "今日はEmacs".to_string(),
+                marks: vec![
+                    Mark {
+                        at: 0,
+                        kind: Kind::Convert,
+                    },
+                    Mark {
+                        at: 2,
+                        kind: Kind::Convert,
+                    },
+                    Mark {
+                        at: 3,
+                        kind: Kind::Abbrev,
+                    },
+                ],
+            },
+            Marked {
+                text: "きょう".to_string(),
+                marks: vec![Mark {
+                    at: 0,
+                    kind: Kind::Kana,
+                }],
+            },
+        ];
+        assert_eq!(
+            henkan_result(&marked),
+            json!({
+                "candidates": ["今日はEmacs", "きょう"],
+                "marks": [
+                    [[0, "convert"], [2, "convert"], [3, "abbrev"]],
+                    [[0, "kana"]],
+                ],
+            })
+        );
     }
 
     #[test]

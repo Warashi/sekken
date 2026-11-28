@@ -74,7 +74,10 @@ SKK 風の一括変換による Emacs 用日本語入力。
 
 区間の種類はエディタが決め、エンジンは文字から推測しない。エディタは末尾の子音も
 母音を待たずに表のとおり送る（`Kak` は かk、`Kakk` は かっk、`Kaki` で かき に変わる）。
-応答は `{"candidates": ["今日はEmacs", ...]}`。他に `version`、`register`、`shutdown`、通知 `exit` がある。
+応答は `{"candidates": ["今日はEmacs", ...], "marks": [[[0, "convert"], [2, "convert"], [3, "literal"]], ...]}`。
+`marks` は `candidates` と同じ順で、候補の中で各区間が始まる位置（先頭からの文字数）と
+その区間の種類を並べる。送り仮名や数値変換で 2 区間を 1 語にした候補は、頭の区間の印だけを持つ。
+他に `version`、`register`、`shutdown`、通知 `exit` がある。
 
 `register` の params は `{"yomi": "わらし", "surface": "藁市"}`。送りなしの語として
 `--user-jisyo` のユーザー辞書に足し、そのファイルに書く。`--user-jisyo` が無い、語に `/` や `;` を

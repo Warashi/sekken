@@ -2,7 +2,7 @@
 
 use crate::candidates::{candidates_at, homophones};
 use crate::dictionary::Dictionary;
-use crate::input::{Input, Piece};
+use crate::input::{Input, Kind, Piece};
 use crate::kana::hira2kata;
 use crate::lattice::{Lattice, Weights};
 use crate::scorer::Scorer;
@@ -55,6 +55,14 @@ impl<S: Scorer> Sekken<S> {
 
     /// 入力を変換し、良い順に最大 `top_n` 個の文字列を返す。
     pub fn henkan(&self, input: &Input, top_n: usize) -> Vec<String> {
+        self.henkan_marked(input, top_n)
+            .into_iter()
+            .map(|m| m.text)
+            .collect()
+    }
+
+    /// `henkan` と同じ候補を、各区間の頭の位置と種類を付けて返す。
+    pub fn henkan_marked(&self, input: &Input, top_n: usize) -> Vec<Marked> {
         let input = &self.resolve(input);
         // 先頭の変換しない区間は格子に入れず、文頭のかなとして候補に前置する。ただし変換する区間の
         // 直前の数字の literal は、数値変換（`'3;tu` の 三つ）で書き換えるので格子に入れる。
@@ -73,34 +81,35 @@ impl<S: Scorer> Sekken<S> {
         {
             head_len -= 1;
         }
-        let head: String = input.pieces[..head_len]
-            .iter()
-            .map(|p| p.text.as_str())
-            .collect();
+        let head = Marked::join(
+            input.pieces[..head_len]
+                .iter()
+                .map(|p| (p.text.as_str(), p.kind)),
+        );
         let pieces = &input.pieces[head_len..];
         if pieces.is_empty() {
-            let kata = hira2kata(&head);
-            return if kata == head {
+            let kata = hira2kata(&head.text);
+            return if kata == head.text {
                 vec![head]
             } else {
-                vec![head, kata]
+                let marks = head.marks.clone();
+                vec![head, Marked { text: kata, marks }]
             };
         }
+        let along = |path: &crate::lattice::Path| {
+            head.then(&Marked::along(pieces, &path.surfaces, &path.spans))
+        };
         let reading = input.reading();
         let lattice = self.lattice(pieces);
         let decoded = self
             .speculator
-            .decode(&lattice, &self.scorer, &reading, &head, top_n);
-        let mut result: Vec<String> = decoded
-            .scored
-            .into_iter()
-            .map(|path| head.clone() + &path.surfaces.concat())
-            .collect();
+            .decode(&lattice, &self.scorer, &reading, &head.text, top_n);
+        let mut result: Vec<Marked> = decoded.scored.iter().map(along).collect();
         // 反復で得た経路だけでは足りないので、残りは格子の順位で埋める。
-        for path in decoded.lattice {
-            let s = head.clone() + &path.surfaces.concat();
-            if !result.contains(&s) {
-                result.push(s);
+        for path in &decoded.lattice {
+            let m = along(path);
+            if !result.iter().any(|r| r.text == m.text) {
+                result.push(m);
             }
         }
         result.truncate(top_n);
@@ -110,13 +119,67 @@ impl<S: Scorer> Sekken<S> {
             && piece.kind == crate::input::Kind::Convert
         {
             for surface in homophones(&self.dict, &self.user, &piece.text) {
-                let s = head.clone() + &surface;
-                if !result.contains(&s) {
-                    result.push(s);
+                let m = head.then(&Marked::join([(surface.as_str(), piece.kind)]));
+                if !result.iter().any(|r| r.text == m.text) {
+                    result.push(m);
                 }
             }
         }
         result
+    }
+}
+
+/// 候補の文字列のうち、1 つの区間（まとめた区間なら頭の区間）が始まる位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    /// 候補の先頭からの文字数。エディタが文字単位で添字を引くので byte で数えない。
+    pub at: usize,
+    pub kind: Kind,
+}
+
+/// 区間の頭の印を付けた候補。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marked {
+    pub text: String,
+    pub marks: Vec<Mark>,
+}
+
+impl Marked {
+    /// 区間ごとの (表層, 種類) をつなぐ。
+    fn join<'a>(parts: impl IntoIterator<Item = (&'a str, Kind)>) -> Marked {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        let mut at = 0;
+        for (surface, kind) in parts {
+            marks.push(Mark { at, kind });
+            at += surface.chars().count();
+            text.push_str(surface);
+        }
+        Marked { text, marks }
+    }
+
+    /// 格子の経路の表層を、各候補が消費した区間の頭の種類でつなぐ。
+    fn along(pieces: &[Piece], surfaces: &[String], spans: &[usize]) -> Marked {
+        let mut index = 0;
+        Marked::join(surfaces.iter().zip(spans).map(|(surface, span)| {
+            let kind = pieces[index].kind;
+            index += span;
+            (surface.as_str(), kind)
+        }))
+    }
+
+    /// 後ろに `rest` を続ける。
+    fn then(&self, rest: &Marked) -> Marked {
+        let offset = self.text.chars().count();
+        let mut marks = self.marks.clone();
+        marks.extend(rest.marks.iter().map(|m| Mark {
+            at: m.at + offset,
+            kind: m.kind,
+        }));
+        Marked {
+            text: format!("{}{}", self.text, rest.text),
+            marks,
+        }
     }
 }
 
@@ -355,5 +418,86 @@ mod tests {
     #[test]
     fn 空の入力は空の候補を返す() {
         assert_eq!(sekken().henkan(&Input::default(), 3), [""]);
+    }
+
+    fn marks(pairs: &[(usize, Kind)]) -> Vec<Mark> {
+        pairs.iter().map(|&(at, kind)| Mark { at, kind }).collect()
+    }
+
+    #[test]
+    fn 候補に各区間の頭の文字位置と種類を付ける() {
+        let r = sekken().henkan_marked(&roman("soreHaNekoDa"), 1);
+        assert_eq!(r[0].text, "それは猫だ");
+        assert_eq!(
+            r[0].marks,
+            marks(&[
+                (0, Kind::Kana),
+                (2, Kind::Convert),
+                (3, Kind::Convert),
+                (4, Kind::Convert)
+            ])
+        );
+        // 位置は byte でなく文字で数える。綴りのままの区間も同じ。
+        let input = Input::new(vec![
+            Piece::literal("Emacs"),
+            Piece::convert("で"),
+            Piece::convert("ねこ"),
+            Piece::literal("Vim"),
+            Piece::convert("だ"),
+        ]);
+        assert_eq!(
+            sekken().henkan_marked(&input, 1)[0].marks,
+            marks(&[
+                (0, Kind::Literal),
+                (5, Kind::Convert),
+                (6, Kind::Convert),
+                (7, Kind::Literal),
+                (10, Kind::Convert)
+            ])
+        );
+    }
+
+    #[test]
+    fn 二つの区間をまとめた候補は頭の区間の種類で印を_1_つにする() {
+        let input = Input::new(vec![Piece::literal("3"), Piece::convert("つ")]);
+        let r = sekken().henkan_marked(&input, 5);
+        let three = r.iter().find(|m| m.text == "三つ").expect("三つ");
+        assert_eq!(three.marks, marks(&[(0, Kind::Literal)]));
+        let digit = r.iter().find(|m| m.text == "3つ").expect("3つ");
+        assert_eq!(
+            digit.marks,
+            marks(&[(0, Kind::Literal), (1, Kind::Convert)])
+        );
+    }
+
+    #[test]
+    fn 同音語とかなだけの候補にも区間の頭の印を付ける() {
+        let input = Input::new(vec![Piece::kana("それは"), Piece::convert("かい")]);
+        for m in sekken().henkan_marked(&input, 1) {
+            assert_eq!(
+                m.marks,
+                marks(&[(0, Kind::Kana), (3, Kind::Convert)]),
+                "{m:?}"
+            );
+        }
+        let r = sekken().henkan_marked(&roman("kyou'emacs"), 5);
+        for m in &r {
+            assert_eq!(
+                m.marks,
+                marks(&[(0, Kind::Kana), (3, Kind::Literal)]),
+                "{m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 印付きの候補の文字列は_henkan_と同じ() {
+        let input = roman("WagahaihaNekodearu.");
+        let texts: Vec<String> = sekken()
+            .henkan_marked(&input, 3)
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(texts, sekken().henkan(&input, 3));
     }
 }
