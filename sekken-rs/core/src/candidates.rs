@@ -158,6 +158,12 @@ fn okuri_ari(dict: &Dictionary, yomi: &str, okuri: &str) -> Vec<String> {
     out
 }
 
+/// `len` 区間の入力で、区間 `index` の文字列を変えると `candidates_at` が変わりうる区間。
+/// `candidates_at` は前の区間（数字の literal）と次の区間（送り仮名・数値変換）までしか読まない。
+pub fn affected_by(index: usize, len: usize) -> std::ops::Range<usize> {
+    index.saturating_sub(1)..(index + 2).min(len)
+}
+
 /// 位置 `index` の区間から始まる候補をすべて列挙する。
 ///
 /// 変換区間 `わがはいは` は「辞書の読み `わがはい` + 残りのかな `は`」のように
@@ -461,6 +467,32 @@ emacs /Ｅｍａｃｓ/イーマックス/
 
     fn surfaces(c: &[Candidate]) -> Vec<&str> {
         c.iter().map(|c| c.surface.as_str()).collect()
+    }
+
+    #[test]
+    fn 区間の文字列を変えても_affected_by_の外の候補は変わらない() {
+        let pieces = vec![
+            Piece::literal("3"),
+            Piece::convert("つ"),
+            Piece::convert("か"),
+            Piece::convert("く"),
+            Piece::convert("お"),
+        ];
+        // 数値変換・送り仮名・接頭辞の見出しに当たる文字列と当たらない文字列に差し替える。
+        for index in 0..pieces.len() {
+            for text in ["4", "こ", "き", "かい", "ねこ"] {
+                let mut changed = pieces.clone();
+                changed[index].text = text.to_string();
+                let affected = affected_by(index, pieces.len());
+                for j in (0..pieces.len()).filter(|j| !affected.contains(j)) {
+                    assert_eq!(
+                        candidates_at(&dict(), &Dictionary::default(), &changed, j),
+                        candidates_at(&dict(), &Dictionary::default(), &pieces, j),
+                        "区間 {index} を {text} にしたときの区間 {j}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! 入力から変換候補列までを束ねる入口。
 
-use crate::candidates::{candidates_at, homophones};
+use crate::candidates::{Candidate, affected_by, candidates_at, homophones};
 use crate::dictionary::Dictionary;
 use crate::input::{Input, Kind, Piece};
 use crate::kana::hira2kata;
-use crate::lattice::{Lattice, Weights};
+use crate::lattice::{Constraint, Lattice, Search, Weights};
 use crate::scorer::Scorer;
 use crate::speculate::Speculator;
 
@@ -32,23 +32,62 @@ impl<S: Scorer> Sekken<S> {
     /// 読みの候補を持つ区間を、前から順に、入力全体の格子の 1 位のコストが最も小さく
     /// なる候補に置き換える。読みごとに検証器まで通すと候補の数だけ打鍵が遅くなり、
     /// 打ち間違いを直した読みの選び分けは格子のコストだけでも検証器を通すより外れない。
+    ///
+    /// 読みで変わるのは区間 i の前後の候補だけなので、それより前の探索とほかの区間の
+    /// 候補は読みの候補の間で使い回し、変わる区間から後ろだけを候補ごとに探索する。
     pub fn resolve(&self, input: &Input) -> Input {
         let mut pieces = input.pieces.clone();
-        for i in 0..pieces.len() {
+        let n = pieces.len();
+        for i in 0..n {
             let alternatives = std::mem::take(&mut pieces[i].alternatives);
-            let best = alternatives
-                .into_iter()
-                .filter_map(|text| {
-                    pieces[i].text = text.clone();
-                    let cost = self.lattice(&pieces).nbest(&self.scorer, 1).first()?.cost;
-                    Some((text, cost))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((text, _)) = best {
-                pieces[i].text = text;
-            } else {
-                pieces[i].text = input.pieces[i].text.clone();
+            if alternatives.is_empty() {
+                continue;
             }
+            let affected = affected_by(i, n);
+            let fixed: Vec<Vec<Candidate>> = (0..n)
+                .map(|j| {
+                    if affected.contains(&j) {
+                        Vec::new()
+                    } else {
+                        candidates_at(&self.dict, &self.user, &pieces, j)
+                    }
+                })
+                .collect();
+            let varied: Vec<(String, Vec<Vec<Candidate>>)> = alternatives
+                .into_iter()
+                .map(|text| {
+                    pieces[i].text = text.clone();
+                    let cands = affected
+                        .clone()
+                        .map(|j| candidates_at(&self.dict, &self.user, &pieces, j))
+                        .collect();
+                    (text, cands)
+                })
+                .collect();
+            let mut search = Search::new(self.weights, &self.scorer);
+            for cands in &fixed[..affected.start] {
+                search.push(cands);
+            }
+            let mut prefix = search.begin(n, 1);
+            search.advance(&mut prefix, affected.start, &Constraint::default());
+            let mut best: Option<(&String, f64)> = None;
+            for (text, cands) in &varied {
+                search.truncate(affected.start);
+                for cands in cands.iter().chain(&fixed[affected.end..]) {
+                    search.push(cands);
+                }
+                let mut forward = prefix.clone();
+                search.advance(&mut forward, n, &Constraint::default());
+                if let Some(path) = search.finish(forward, 1).first()
+                    && best.is_none_or(|(_, cost)| path.cost.total_cmp(&cost).is_lt())
+                {
+                    best = Some((text, path.cost));
+                }
+            }
+            pieces[i].text = match best {
+                Some((text, _)) => text.clone(),
+                None => input.pieces[i].text.clone(),
+            };
         }
         Input::new(pieces)
     }
@@ -334,6 +373,77 @@ mod tests {
             sekken().resolve(&input),
             Input::new(vec![Piece::kana("それは"), Piece::convert("ねこ")])
         );
+    }
+
+    /// 読みの候補ごとに入力全体の格子を組んで 1 位のコストが最小の読みを選ぶ。
+    fn resolve_by_whole_lattice<S: Scorer>(s: &Sekken<S>, input: &Input) -> Input {
+        let mut pieces = input.pieces.clone();
+        for i in 0..pieces.len() {
+            let alternatives = std::mem::take(&mut pieces[i].alternatives);
+            let best = alternatives
+                .into_iter()
+                .filter_map(|text| {
+                    pieces[i].text = text.clone();
+                    let cost = s.lattice(&pieces).nbest(&s.scorer, 1).first()?.cost;
+                    Some((text, cost))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            pieces[i].text = best.map_or_else(|| input.pieces[i].text.clone(), |(text, _)| text);
+        }
+        Input::new(pieces)
+    }
+
+    /// 表層形ごとに決まったコストを返すスコアラー。読みの選び分けが格子の前後に依るようにする。
+    struct Hashed;
+    impl Scorer for Hashed {
+        fn unigram(&self, s: &str) -> f64 {
+            s.chars().map(|c| c as u32 % 7).sum::<u32>() as f64
+        }
+        fn bigram(&self, l: Option<&str>, r: Option<&str>) -> f64 {
+            let tail = l.and_then(|l| l.chars().last()).map_or(3, |c| c as u32);
+            let head = r.and_then(|r| r.chars().next()).map_or(5, |c| c as u32);
+            ((tail * 31 + head) % 11) as f64
+        }
+    }
+
+    #[test]
+    fn 前後に区間が続いても読みは入力全体の格子で選ぶのと同じ() {
+        let s = Sekken {
+            dict: Dictionary::parse(
+                ";; okuri-ari entries.\nかk /書/掛/\nなk /泣/鳴/\n;; okuri-nasi entries.\n\
+                 ねこ /猫/\nかい /貝/会/回/\nなか /中/仲/\nか /蚊/可/\n#つ /#1つ/#0つ/\n",
+            ),
+            user: Dictionary::default(),
+            scorer: Hashed,
+            weights: Weights::default(),
+            speculator: speculator(Box::new(Indifferent)),
+        };
+        let alts = ["か", "かい", "かく", "なか", "ねこ", "く"];
+        let texts = ["ねこ", "が", "な", "く", "かい", "で", "か", "く"];
+        // 読みの候補を持つ区間を、送り仮名で前後の区間とつながる位置も含めて 1 つずつ動かす。
+        for i in 0..texts.len() {
+            for skip in 0..alts.len() {
+                let mut pieces: Vec<Piece> = texts.iter().map(|t| Piece::convert(*t)).collect();
+                pieces[i] = pieces[i]
+                    .clone()
+                    .with_alternatives(alts.iter().cycle().skip(skip).take(3).copied());
+                let input = Input::new(pieces);
+                assert_eq!(
+                    s.resolve(&input),
+                    resolve_by_whole_lattice(&s, &input),
+                    "{i} {skip}"
+                );
+            }
+        }
+        // 読みの候補を持つ区間が複数あり、数字の literal の後ろにも来る。
+        let input = Input::new(vec![
+            Piece::literal("3"),
+            Piece::convert("つ").with_alternatives(["つ", "か"]),
+            Piece::convert("な"),
+            Piece::convert("か").with_alternatives(["く", "かい", "か"]),
+            Piece::convert("ねこ").with_alternatives(["ねこ", "なか"]),
+        ]);
+        assert_eq!(s.resolve(&input), resolve_by_whole_lattice(&s, &input));
     }
 
     #[test]
