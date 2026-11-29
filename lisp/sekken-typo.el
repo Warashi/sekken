@@ -4,8 +4,8 @@
 
 ;;; Commentary:
 ;; どのキーにもならないと決まった英字（`knaji' の k）を打ち間違いとみなし、
-;; その周りの入れ替わり・余分な 1 文字・隣接キー（QWERTY）を直して英字が
-;; 残らなくなる読みを並べる。ローマ字は 1 文字の直しのほとんどがかなになり、
+;; その周りの入れ替わり・余分な 1 文字・隣接キー（QWERTY）・抜けた母音を直して
+;; 英字が残らなくなる読みを並べる。ローマ字は 1 文字の直しのほとんどがかなになり、
 ;; 綴りだけでは 1 つに絞れないので、選ぶのはエンジンに任せる。
 
 ;;; Code:
@@ -94,7 +94,11 @@
       (dolist (p (list (1+ i) i))
         (when (and (< p len) (<= ?a (aref roman p) ?z))
           (dolist (c (sekken-typo--neighbors (aref roman p)))
-            (edit p (1+ p) (string c))))))
+            (edit p (1+ p) (string c)))))
+      ;; 抜けた母音: 詰まった英字の直後か、sh・ts のような 2 文字の子音の後。
+      (dolist (p (list (1+ i) (+ i 2)))
+        (dolist (v '("a" "i" "u" "e" "o"))
+          (edit p p v))))
     (nreverse result)))
 
 (defun sekken-typo-alternatives (roman)

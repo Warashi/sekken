@@ -17,6 +17,12 @@
   (should (member "かんじ" (sekken-typo-alternatives "kanjhi")))
   (should (member "にほんご" (sekken-typo-alternatives "nihpngo"))))
 
+(ert-deftest sekken-typo/抜けた母音を補った読みを候補にする ()
+  (should (member "かんじ" (sekken-typo-alternatives "knji")))
+  (should (member "にほんご" (sekken-typo-alternatives "nihngo")))
+  ;; sh のような 2 文字の子音は、詰まった英字の 2 つ先に母音が抜けている。
+  (should (member "しごと" (sekken-typo-alternatives "shgoto"))))
+
 (ert-deftest sekken-typo/候補は英字の残らない読みを重ねずに並べる ()
   (let ((alternatives (sekken-typo-alternatives "kanjhi")))
     (should (equal alternatives (delete-dups (copy-sequence alternatives))))
