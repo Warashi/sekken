@@ -129,32 +129,50 @@ impl QMatrix {
 
     /// 行 `r` と `x`（長さ k）の内積。`x` も量子化して、行列積と同じ値にする。
     pub fn dot_row(&self, r: usize, x: &[f32]) -> f32 {
-        debug_assert_eq!(x.len(), self.k);
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v) = self.dot_row_vnni(r, x) {
-            return v;
-        }
-        let mut q = vec![0i8; self.kp];
-        let s = quantize(x, &mut q[..self.k]);
-        dot_i8(&q, &self.data[r * self.kp..(r + 1) * self.kp]) as f32 * s * self.scale[r]
+        self.dot_row_input(r, &self.quantize_input(x))
     }
 
-    /// `dot_row` を行列積と同じ量子化と `vpdpbusd` で取る。VNNI が無ければ `None`。
-    #[cfg(target_arch = "x86_64")]
-    fn dot_row_vnni(&self, r: usize, x: &[f32]) -> Option<f32> {
-        let dot = match self.kernel {
-            Kernel::Avx512Vnni => vnni512::dot,
-            Kernel::AvxVnni => vnni256::dot,
-            Kernel::Portable => return None,
-        };
+    /// `dot_row` に渡す入力を量子化する。同じ入力を何行とも掛けるときに使い回す。
+    pub fn quantize_input(&self, x: &[f32]) -> QInput {
+        debug_assert_eq!(x.len(), self.k);
         let mut q = vec![0i8; self.kp];
         let mut s = [0.0f32];
-        quantize_rows(self.kernel, x, self.k, self.kp, &mut q, &mut s);
-        let row = &self.data[r * self.kp..(r + 1) * self.kp];
-        // 命令は `available` で CPU にあることを確かめた。
-        let acc = unsafe { dot(&q, row) } - 128 * self.sum[r];
-        Some(acc as f32 * s[0] * self.scale[r])
+        match self.kernel {
+            // VNNI は行列積と同じく 128 を足して符号なしにする。
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512Vnni | Kernel::AvxVnni => {
+                quantize_rows(self.kernel, x, self.k, self.kp, &mut q, &mut s)
+            }
+            _ => s[0] = quantize(x, &mut q[..self.k]),
+        }
+        QInput { q, s: s[0] }
     }
+
+    /// 行 `r` と量子化した入力の内積。入力は同じ命令の `QMatrix` で量子化したもの。
+    pub fn dot_row_input(&self, r: usize, x: &QInput) -> f32 {
+        debug_assert_eq!(x.q.len(), self.kp);
+        let row = &self.data[r * self.kp..(r + 1) * self.kp];
+        #[cfg(target_arch = "x86_64")]
+        {
+            let dot = match self.kernel {
+                Kernel::Avx512Vnni => Some(vnni512::dot as unsafe fn(&[i8], &[i8]) -> i32),
+                Kernel::AvxVnni => Some(vnni256::dot as unsafe fn(&[i8], &[i8]) -> i32),
+                Kernel::Portable => None,
+            };
+            if let Some(dot) = dot {
+                // 命令は `available` で CPU にあることを確かめた。
+                let acc = unsafe { dot(&x.q, row) } - 128 * self.sum[r];
+                return acc as f32 * x.s * self.scale[r];
+            }
+        }
+        dot_i8(&x.q, row) as f32 * x.s * self.scale[r]
+    }
+}
+
+/// `QMatrix::quantize_input` で量子化した入力。
+pub struct QInput {
+    q: Vec<i8>,
+    s: f32,
 }
 
 /// `vpdpbusd` が 1 命令で `lanes` 列 × 4 個の積和を取れるように並べ替える。列を `lanes` ずつの

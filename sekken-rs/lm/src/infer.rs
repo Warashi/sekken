@@ -17,7 +17,7 @@ use std::sync::RwLock;
 use anyhow::{Context as _, Result, bail};
 
 use crate::config::{ModelConfig, Weight};
-use crate::quant::{QMatrix, matmul_q};
+use crate::quant::{QInput, QMatrix, matmul_q};
 use crate::simd;
 
 /// 線形層の重み（出力 × 入力）。`Infer::int8` の後は int8 だけを持つ。
@@ -478,13 +478,26 @@ impl Infer {
 
     /// `hidden` に対する語 `id` の対数確率。`lse` はその位置の log-sum-exp。
     pub fn log_prob(&self, hidden: &[f32], lse: f32, id: u32) -> f32 {
+        self.log_prob_input(&HeadInput(None), hidden, lse, id)
+    }
+
+    /// 同じ位置の語を何度も問うときのために、`hidden` を出力層の入力として量子化しておく。
+    /// 出力層が f32 なら何もしない。
+    pub fn head_input(&self, hidden: &[f32]) -> HeadInput {
+        let head = self.head.read().unwrap();
+        HeadInput(head.q.as_ref().map(|q| q.quantize_input(hidden)))
+    }
+
+    /// `log_prob` を、`head_input` で量子化しておいた `hidden` で取る。値は `log_prob` と同じ。
+    pub fn log_prob_input(&self, input: &HeadInput, hidden: &[f32], lse: f32, id: u32) -> f32 {
         let d = self.cfg.d_model;
         let id = id as usize;
         let head = self.head.read().unwrap();
         // log-sum-exp と同じ行列積の値にしないと、確率の和が 1 からずれる。
-        let logit = match &head.q {
-            Some(q) => q.dot_row(id, hidden),
-            None => dot(&head.weight[id * d..(id + 1) * d], hidden),
+        let logit = match (&head.q, &input.0) {
+            (Some(q), Some(x)) => q.dot_row_input(id, x),
+            (Some(q), None) => q.dot_row(id, hidden),
+            (None, _) => dot(&head.weight[id * d..(id + 1) * d], hidden),
         };
         logit + head.bias[id] - lse
     }
@@ -745,6 +758,9 @@ impl Infer {
         x_prev.copy_from_slice(xh);
     }
 }
+
+/// 出力層の入力として量子化した位置の出力（`Infer::head_input`）。
+pub struct HeadInput(Option<QInput>);
 
 /// d_state の上限。回した B、C をスタックに置くため。
 const MAX_STATE: usize = 256;
@@ -1349,6 +1365,28 @@ mod tests {
             assert_close(&pf, &pq, 0.1);
             let total: f32 = pq.iter().map(|p| p.exp()).sum();
             assert!((total - 1.0).abs() < 1e-4, "pos={pos} total={total}");
+        }
+    }
+
+    #[test]
+    fn 量子化しておいた出力からの対数確率は都度の値と同じ() {
+        for infer in [infer(), infer().int8()] {
+            let ids = [0u32, 3, 4, 5, 6, 1];
+            let read = infer.read(&[Chain {
+                state: &infer.init_state(),
+                ids: &ids,
+            }]);
+            let d = infer.cfg.d_model;
+            for pos in 0..ids.len() {
+                let hidden = &read.hidden[pos * d..(pos + 1) * d];
+                let input = infer.head_input(hidden);
+                for id in 0..infer.cfg.vocab_size as u32 {
+                    assert_eq!(
+                        infer.log_prob_input(&input, hidden, read.lse[pos], id),
+                        infer.log_prob(hidden, read.lse[pos], id)
+                    );
+                }
+            }
         }
     }
 
