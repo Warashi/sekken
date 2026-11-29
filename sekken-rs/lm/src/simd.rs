@@ -5,7 +5,8 @@
 //!
 //! exp は Cephes の expf と同じ範囲縮小と 6 次多項式で、誤差は数 ulp。
 //! どちらも無い環境は libm のままなので、環境によって最下位の桁が違いうる。
-//! sin・cos の多項式は NEON だけで、x86_64 は libm のまま。
+//! 累積角の sin・cos の多項式は、Legacy の `advance_angles` では NEON だけ、Official の
+//! `official_angles` では NEON と AVX2 で使う。
 
 /// `g[i] = silu(g[i]) * u[i]`。
 pub fn silu_mul(g: &mut [f32], u: &[f32]) {
@@ -38,6 +39,27 @@ pub fn rotate_pairs(
     out: &mut [f32],
 ) {
     rotate_pairs_impl(src, scale, bias, sin, cos, out);
+}
+
+/// `Official` の累積角を進めて sin と cos を求める。
+/// `phi[j] = (phi[j] + tanh(angles[j]) π dt) mod 2π`。
+pub fn official_angles(phi: &mut [f32], angles: &[f32], dt: f32, sin: &mut [f32], cos: &mut [f32]) {
+    let n = phi.len();
+    debug_assert!(angles.len() == n && sin.len() == n && cos.len() == n);
+    #[cfg(target_arch = "x86_64")]
+    if n.is_multiple_of(8) && avx2::available() {
+        // avx2 と fma は確かめた。
+        return unsafe { avx2::official_angles(phi, angles, dt, sin, cos) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n.is_multiple_of(4) {
+        return neon::official_angles(phi, angles, dt, sin, cos);
+    }
+    for j in 0..n {
+        let v = phi[j] + angles[j].tanh() * std::f32::consts::PI * dt;
+        phi[j] = v - std::f32::consts::TAU * (v / std::f32::consts::TAU).floor();
+        (sin[j], cos[j]) = phi[j].sin_cos();
+    }
 }
 
 /// `log(sum(exp(row)))`。
@@ -140,6 +162,44 @@ mod neon {
                 vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sin), sin_sign)),
                 vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(cos), cos_sign)),
             )
+        }
+    }
+
+    /// 4 要素の tanh。`1 - 2 / (exp(2x) + 1)` で、exp が頭打ちになる大きな入力でも ±1 に収まる。
+    #[inline(always)]
+    pub unsafe fn tanh4(x: float32x4_t) -> float32x4_t {
+        unsafe {
+            let e = exp4(vaddq_f32(x, x));
+            let two = vdupq_n_f32(2.0);
+            vsubq_f32(
+                vdupq_n_f32(1.0),
+                vdivq_f32(two, vaddq_f32(e, vdupq_n_f32(1.0))),
+            )
+        }
+    }
+
+    /// `super::official_angles` の NEON 版。長さは 4 の倍数。
+    pub fn official_angles(
+        phi: &mut [f32],
+        angles: &[f32],
+        dt: f32,
+        sin: &mut [f32],
+        cos: &mut [f32],
+    ) {
+        // NEON は aarch64 の基本命令。添字は長さ（4 の倍数）に収めている。
+        unsafe {
+            let step = vdupq_n_f32(std::f32::consts::PI * dt);
+            let tau = vdupq_n_f32(std::f32::consts::TAU);
+            let inv_tau = vdupq_n_f32(1.0 / std::f32::consts::TAU);
+            for j in (0..phi.len()).step_by(4) {
+                let t = tanh4(vld1q_f32(angles.as_ptr().add(j)));
+                let v = vfmaq_f32(vld1q_f32(phi.as_ptr().add(j)), t, step);
+                let p = vfmsq_f32(v, tau, vrndmq_f32(vmulq_f32(v, inv_tau)));
+                vst1q_f32(phi.as_mut_ptr().add(j), p);
+                let (sn, cs) = sincos4(p);
+                vst1q_f32(sin.as_mut_ptr().add(j), sn);
+                vst1q_f32(cos.as_mut_ptr().add(j), cs);
+            }
         }
     }
 
@@ -333,6 +393,90 @@ mod avx2 {
         _mm256_mul_ps(p, _mm256_castsi256_ps(e))
     }
 
+    /// 8 要素の tanh。式は `neon::tanh4` と同じ。
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn tanh8(x: __m256) -> __m256 {
+        let e = exp8(_mm256_add_ps(x, x));
+        let d = _mm256_div_ps(_mm256_set1_ps(2.0), _mm256_add_ps(e, _mm256_set1_ps(1.0)));
+        _mm256_sub_ps(_mm256_set1_ps(1.0), d)
+    }
+
+    /// 8 要素の sin と cos。範囲縮小と多項式は `neon::sincos4` と同じ。
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn sincos8(x: __m256) -> (__m256, __m256) {
+        let sign_x = _mm256_and_si256(_mm256_castps_si256(x), _mm256_set1_epi32(i32::MIN));
+        let ax = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
+        // j = 象限番号 × 2（偶数に丸める）
+        let j = _mm256_cvttps_epi32(_mm256_mul_ps(ax, _mm256_set1_ps(1.273_239_5)));
+        let j = _mm256_and_si256(
+            _mm256_add_epi32(j, _mm256_set1_epi32(1)),
+            _mm256_set1_epi32(!1),
+        );
+        let y = _mm256_cvtepi32_ps(j);
+        let r = _mm256_fnmadd_ps(y, _mm256_set1_ps(0.785_156_25), ax);
+        let r = _mm256_fnmadd_ps(y, _mm256_set1_ps(2.418_756_5e-4), r);
+        let r = _mm256_fnmadd_ps(y, _mm256_set1_ps(3.774_895e-8), r);
+        let z = _mm256_mul_ps(r, r);
+        let mut ps = _mm256_set1_ps(-1.951_529_6e-4);
+        ps = _mm256_fmadd_ps(ps, z, _mm256_set1_ps(8.332_161e-3));
+        ps = _mm256_fmadd_ps(ps, z, _mm256_set1_ps(-1.666_665_5e-1));
+        ps = _mm256_fmadd_ps(_mm256_mul_ps(ps, z), r, r);
+        let mut pc = _mm256_set1_ps(2.443_315_7e-5);
+        pc = _mm256_fmadd_ps(pc, z, _mm256_set1_ps(-1.388_731_6e-3));
+        pc = _mm256_fmadd_ps(pc, z, _mm256_set1_ps(4.166_664_6e-2));
+        pc = _mm256_mul_ps(pc, _mm256_mul_ps(z, z));
+        pc = _mm256_fnmadd_ps(_mm256_set1_ps(0.5), z, pc);
+        pc = _mm256_add_ps(pc, _mm256_set1_ps(1.0));
+        // 象限が奇数なら sin と cos を入れ替える
+        let swap = _mm256_castsi256_ps(_mm256_cmpeq_epi32(
+            _mm256_and_si256(j, _mm256_set1_epi32(2)),
+            _mm256_set1_epi32(2),
+        ));
+        let sin = _mm256_blendv_ps(ps, pc, swap);
+        let cos = _mm256_blendv_ps(pc, ps, swap);
+        // 符号: sin は象限 2・3 と入力の符号、cos は象限 1・2
+        let sin_sign = _mm256_xor_si256(
+            sign_x,
+            _mm256_slli_epi32::<29>(_mm256_and_si256(j, _mm256_set1_epi32(4))),
+        );
+        let cos_sign = _mm256_slli_epi32::<29>(_mm256_and_si256(
+            _mm256_add_epi32(j, _mm256_set1_epi32(2)),
+            _mm256_set1_epi32(4),
+        ));
+        (
+            _mm256_xor_ps(sin, _mm256_castsi256_ps(sin_sign)),
+            _mm256_xor_ps(cos, _mm256_castsi256_ps(cos_sign)),
+        )
+    }
+
+    /// `super::official_angles` の AVX2 版。長さは 8 の倍数。
+    #[target_feature(enable = "avx2,fma")]
+    pub fn official_angles(
+        phi: &mut [f32],
+        angles: &[f32],
+        dt: f32,
+        sin: &mut [f32],
+        cos: &mut [f32],
+    ) {
+        let step = _mm256_set1_ps(std::f32::consts::PI * dt);
+        let tau = _mm256_set1_ps(std::f32::consts::TAU);
+        let inv_tau = _mm256_set1_ps(1.0 / std::f32::consts::TAU);
+        for j in (0..phi.len()).step_by(8) {
+            // 添字は長さ（8 の倍数）に収めている。
+            unsafe {
+                let t = tanh8(_mm256_loadu_ps(angles.as_ptr().add(j)));
+                let v = _mm256_fmadd_ps(t, step, _mm256_loadu_ps(phi.as_ptr().add(j)));
+                let p = _mm256_fnmadd_ps(tau, _mm256_floor_ps(_mm256_mul_ps(v, inv_tau)), v);
+                _mm256_storeu_ps(phi.as_mut_ptr().add(j), p);
+                let (sn, cs) = sincos8(p);
+                _mm256_storeu_ps(sin.as_mut_ptr().add(j), sn);
+                _mm256_storeu_ps(cos.as_mut_ptr().add(j), cs);
+            }
+        }
+    }
+
     /// 8 要素の silu。大きな負の入力は `neon::silu4` と同じく 0 にする。
     #[inline]
     #[target_feature(enable = "avx2,fma")]
@@ -511,6 +655,31 @@ mod tests {
         mul_silu(&mut d, &u, &x);
         for ((got, x), u) in d.iter().zip(&x).zip(&u) {
             assert_rel(*got, u * silu(*x), 1e-6);
+        }
+    }
+
+    #[test]
+    fn 公式の累積角の_sin_cos_は_libm_の式に近い() {
+        // SIMD の幅の倍数と端数、大きな角（tanh が飽和する）と負の角を含める。
+        for n in [8, 16, 6] {
+            let angles: Vec<f32> = (0..n).map(|i| (i as f32 - 3.0) * 1.7).collect();
+            let mut phi: Vec<f32> = (0..n).map(|i| i as f32 * 0.9 - 2.0).collect();
+            let mut want = phi.clone();
+            let (mut sin, mut cos) = (vec![0.0f32; n], vec![0.0f32; n]);
+            for step in 0..50 {
+                let dt = 0.05 + (step % 7) as f32 * 0.3;
+                official_angles(&mut phi, &angles, dt, &mut sin, &mut cos);
+                for j in 0..n {
+                    let v = want[j] + angles[j].tanh() * std::f32::consts::PI * dt;
+                    want[j] = v - std::f32::consts::TAU * (v / std::f32::consts::TAU).floor();
+                    assert!((phi[j] - want[j]).abs() < 1e-4, "n {n} step {step} j {j}");
+                    // 以降の比較は同じ角で取る。
+                    want[j] = phi[j];
+                    let (s, c) = phi[j].sin_cos();
+                    assert!((sin[j] - s).abs() < 2e-6, "{} vs {s}", sin[j]);
+                    assert!((cos[j] - c).abs() < 2e-6, "{} vs {c}", cos[j]);
+                }
+            }
         }
     }
 

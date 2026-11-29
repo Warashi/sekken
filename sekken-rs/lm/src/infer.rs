@@ -727,15 +727,15 @@ impl Infer {
         let lambda = sigmoid(trap[hd]);
         let gamma = lambda * dt;
         let beta = (1.0 - lambda) * dt * alpha;
-        for (ph, an) in phi.iter_mut().zip(&angles[..r]) {
-            let v = *ph + an.tanh() * std::f32::consts::PI * dt;
-            *ph = v - TWO_PI * (v / TWO_PI).floor();
-        }
+        let mut sin = [0.0f32; MAX_STATE / 2];
+        let mut cos = [0.0f32; MAX_STATE / 2];
+        let (sin, cos) = (&mut sin[..r], &mut cos[..r]);
+        simd::official_angles(phi, &angles[..r], dt, sin, cos);
         let mut k = [0.0f32; MAX_STATE];
         let mut q = [0.0f32; MAX_STATE];
         let bias = hd * n..(hd + 1) * n;
-        norm_bias_rotate(b, &m.b_norm, &m.b_bias[bias.clone()], phi, &mut k[..n]);
-        norm_bias_rotate(c, &m.c_norm, &m.c_bias[bias], phi, &mut q[..n]);
+        norm_bias_rotate(b, &m.b_norm, &m.b_bias[bias.clone()], sin, cos, &mut k[..n]);
+        norm_bias_rotate(c, &m.c_norm, &m.c_bias[bias], sin, cos, &mut q[..n]);
         let xh = &x[hd * p..(hd + 1) * p];
         let coef = OfficialStep {
             k_prev,
@@ -1160,7 +1160,6 @@ fn rms_scale(x: &[f32]) -> f32 {
 }
 
 const A_FLOOR: f32 = 1e-4;
-const TWO_PI: f32 = 2.0 * std::f32::consts::PI;
 
 /// 回す角の数 R。公式の rope_fraction = 0.5 と同じく、状態の半分を偶数に丸めた数の組。
 fn rope_angles(d_state: usize) -> usize {
@@ -1174,15 +1173,21 @@ fn heavy_tail(x: f32) -> f32 {
 }
 
 /// `v` を RMSNorm（重み `norm`、eps 1e-5）して `bias` を足し、先頭 2R 個を隣り合う 2 つずつ
-/// 角 `phi`（R 個）だけ回して `dst` に書く。
-fn norm_bias_rotate(v: &[f32], norm: &[f32], bias: &[f32], phi: &[f32], dst: &mut [f32]) {
+/// R 個の角（その sin と cos）だけ回して `dst` に書く。
+fn norm_bias_rotate(
+    v: &[f32],
+    norm: &[f32],
+    bias: &[f32],
+    sin: &[f32],
+    cos: &[f32],
+    dst: &mut [f32],
+) {
     let ms = v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32;
     let s = 1.0 / (ms + 1e-5).sqrt();
     for ((d, (x, w)), b) in dst.iter_mut().zip(v.iter().zip(norm)).zip(bias) {
         *d = x * s * w + b;
     }
-    for (i, a) in phi.iter().enumerate() {
-        let (sin, cos) = a.sin_cos();
+    for (i, (&sin, &cos)) in sin.iter().zip(cos).enumerate() {
         let (t0, t1) = (dst[2 * i], dst[2 * i + 1]);
         dst[2 * i] = t0 * cos - t1 * sin;
         dst[2 * i + 1] = t0 * sin + t1 * cos;
