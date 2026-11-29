@@ -108,19 +108,31 @@ impl Lattice {
     /// この格子を `scorer` で探索する場を作る。同じ格子を制約を変えて何度も
     /// 探索するなら、1 つの場で行うとスコアラーを引き直さない。
     pub fn search<'a>(&'a self, scorer: &'a dyn Scorer) -> Search<'a> {
-        Search::new(self, scorer)
+        let mut search = Search::new(self.weights, scorer);
+        for cands in &self.candidates {
+            search.push(cands);
+        }
+        search
     }
 }
 
 /// 文頭・文末を表す表層形の番号。
 const EDGE: u32 = u32::MAX;
 
-/// 1 つの格子に対する探索の場。表層形を番号で扱い、スコアラーの結果を
+/// 格子に対する探索の場。表層形を番号で扱い、スコアラーの結果を
 /// 番号で覚える。1 セグメントごとに候補数 × ビーム幅の接続コストを引くので、
 /// 文字列を鍵にすると引く時間が探索の時間を決めてしまう。
+///
+/// セグメントは後ろに足し、後ろから外せる。外したセグメントの表層形の番号と
+/// 接続コストは残すので、後ろだけを差し替えて探索し直してもスコアラーを
+/// 引き直さない。
 pub struct Search<'a> {
-    lattice: &'a Lattice,
+    weights: Weights,
     scorer: &'a dyn Scorer,
+    /// セグメントごとの候補。
+    candidates: Vec<&'a [Candidate]>,
+    /// 表層形 → 番号。
+    index: HashMap<&'a str, u32>,
     /// 候補ごとの表層形の番号。同じ表層形は同じ番号。
     ids: Vec<Vec<u32>>,
     /// 番号ごとの表層形。
@@ -129,56 +141,67 @@ pub struct Search<'a> {
     unigram: Vec<Vec<f64>>,
     /// (左の番号, 右の番号) → 接続コスト。文頭・文末は `EDGE`。
     bigram: RefCell<HashMap<(u32, u32), f64, BuildHasherDefault<IdHasher>>>,
-    /// 候補が消費するセグメント数の最大。
+    /// これまでに足した候補が消費するセグメント数の最大。外したセグメントの
+    /// 分も残るが、刈り込む範囲が広がるだけで、経路の増えていない先の刈り込みは
+    /// 何も変えない。
     max_span: usize,
 }
 
 impl<'a> Search<'a> {
-    fn new(lattice: &'a Lattice, scorer: &'a dyn Scorer) -> Search<'a> {
-        let mut index: HashMap<&str, u32> = HashMap::new();
-        let mut surfaces: Vec<&'a str> = Vec::new();
-        let mut ids = Vec::with_capacity(lattice.candidates.len());
-        let mut unigram = Vec::with_capacity(lattice.candidates.len());
-        let mut max_span = 1;
-        for cands in &lattice.candidates {
-            let mut pos_ids = Vec::with_capacity(cands.len());
-            let mut pos_uni = Vec::with_capacity(cands.len());
-            for cand in cands {
-                let id = *index.entry(cand.surface.as_str()).or_insert_with(|| {
-                    surfaces.push(cand.surface.as_str());
-                    (surfaces.len() - 1) as u32
-                });
-                pos_ids.push(id);
-                // ユーザー辞書の語は 1 語として登録されたもので、分かち書きが
-                // 分けた語の間の遷移を課すとモデルが知らない語ほど負ける。
-                let unigram = if cand.user {
-                    0.0
-                } else {
-                    scorer.unigram(&cand.surface)
-                };
-                pos_uni.push(
-                    unigram
-                        + lattice.weights.rank * (1.0 + cand.rank as f64).ln()
-                        + match (cand.kana, cand.after_literal) {
-                            (true, true) => lattice.weights.literal_kana_penalty,
-                            (true, false) => lattice.weights.kana_penalty,
-                            (false, _) => 0.0,
-                        },
-                );
-                max_span = max_span.max(cand.span);
-            }
-            ids.push(pos_ids);
-            unigram.push(pos_uni);
-        }
+    /// セグメントの無い場を作る。
+    pub fn new(weights: Weights, scorer: &'a dyn Scorer) -> Search<'a> {
         Search {
-            lattice,
+            weights,
             scorer,
-            ids,
-            surfaces,
-            unigram,
+            candidates: Vec::new(),
+            index: HashMap::new(),
+            ids: Vec::new(),
+            surfaces: Vec::new(),
+            unigram: Vec::new(),
             bigram: RefCell::new(HashMap::default()),
-            max_span,
+            max_span: 1,
         }
+    }
+
+    /// 後ろにセグメントを 1 つ足す。
+    pub fn push(&mut self, cands: &'a [Candidate]) {
+        let mut pos_ids = Vec::with_capacity(cands.len());
+        let mut pos_uni = Vec::with_capacity(cands.len());
+        for cand in cands {
+            let surfaces = &mut self.surfaces;
+            let id = *self.index.entry(cand.surface.as_str()).or_insert_with(|| {
+                surfaces.push(cand.surface.as_str());
+                (surfaces.len() - 1) as u32
+            });
+            pos_ids.push(id);
+            // ユーザー辞書の語は 1 語として登録されたもので、分かち書きが
+            // 分けた語の間の遷移を課すとモデルが知らない語ほど負ける。
+            let unigram = if cand.user {
+                0.0
+            } else {
+                self.scorer.unigram(&cand.surface)
+            };
+            pos_uni.push(
+                unigram
+                    + self.weights.rank * (1.0 + cand.rank as f64).ln()
+                    + match (cand.kana, cand.after_literal) {
+                        (true, true) => self.weights.literal_kana_penalty,
+                        (true, false) => self.weights.kana_penalty,
+                        (false, _) => 0.0,
+                    },
+            );
+            self.max_span = self.max_span.max(cand.span);
+        }
+        self.candidates.push(cands);
+        self.ids.push(pos_ids);
+        self.unigram.push(pos_uni);
+    }
+
+    /// 先頭の `len` 個を残して後ろのセグメントを外す。
+    pub fn truncate(&mut self, len: usize) {
+        self.candidates.truncate(len);
+        self.ids.truncate(len);
+        self.unigram.truncate(len);
     }
 
     /// コストの小さい順に最大 `top_n` 本の経路をコスト付きで返す。
@@ -187,27 +210,51 @@ impl<'a> Search<'a> {
     }
 
     /// `constraint` を満たす経路に限って `nbest` と同じ探索をする。
+    pub fn nbest_constrained(&self, top_n: usize, constraint: &Constraint) -> Vec<Path> {
+        let n = self.candidates.len();
+        let mut forward = self.begin(n, top_n);
+        self.advance(&mut forward, n, constraint);
+        self.finish(forward, top_n)
+    }
+
+    /// 全部で `n` セグメントの格子を前から探索し始める。`top_n` は `finish` で
+    /// 求める本数で、途中に残す経路の本数を決める。
+    pub fn begin(&self, n: usize, top_n: usize) -> Forward {
+        let mut paths: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        paths[0].push(0);
+        Forward {
+            nodes: vec![Node {
+                cost: 0.0,
+                len: 0,
+                parent: 0,
+                pos: 0,
+                cand: 0,
+                id: EDGE,
+            }],
+            paths,
+            pos: 0,
+            beam: top_n.max(BEAM),
+        }
+    }
+
+    /// セグメント `until` の手前まで探索を進める。場には `until` 個以上の
+    /// セグメントが要る。`until` から先の候補は読まないので、進めた状態は
+    /// 後ろのセグメントを差し替えた場でも続けられる。
     ///
     /// 途中の経路は親を指す節として持ち、表層形の列は最後に組み立てる。
     /// 1 セグメントごとに候補数 × ビーム幅の経路を作るので、そのたびに
     /// 表層形の列を複製すると割り当てが探索の時間を決めてしまう。
-    pub fn nbest_constrained(&self, top_n: usize, constraint: &Constraint) -> Vec<Path> {
-        let n = self.lattice.candidates.len();
-        let beam = top_n.max(BEAM);
-        let mut nodes = vec![Node {
-            cost: 0.0,
-            len: 0,
-            parent: 0,
-            pos: 0,
-            cand: 0,
-            id: EDGE,
-        }];
-        let mut paths: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        paths[0].push(0);
-
-        for pos in 0..n {
+    pub fn advance(&self, forward: &mut Forward, until: usize, constraint: &Constraint) {
+        let n = forward.paths.len() - 1;
+        let Forward {
+            nodes,
+            paths,
+            pos: start,
+            beam,
+        } = forward;
+        for pos in *start..until {
             let incoming = std::mem::take(&mut paths[pos]);
-            for (ci, cand) in self.lattice.candidates[pos].iter().enumerate() {
+            for (ci, cand) in self.candidates[pos].iter().enumerate() {
                 let next = pos + cand.span;
                 if next > n {
                     continue;
@@ -233,11 +280,20 @@ impl<'a> Search<'a> {
             }
             // この位置から届く先だけに経路が増えている。
             for p in &mut paths[pos + 1..(pos + self.max_span + 1).min(n + 1)] {
-                prune(&nodes, p, beam);
+                prune(nodes, p, *beam);
             }
         }
+        *start = until;
+    }
 
-        let mut finals = std::mem::take(&mut paths[n]);
+    /// 最後まで進めた探索から、コストの小さい順に最大 `top_n` 本の経路を返す。
+    pub fn finish(&self, forward: Forward, top_n: usize) -> Vec<Path> {
+        let Forward {
+            mut nodes,
+            mut paths,
+            ..
+        } = forward;
+        let mut finals = paths.pop().unwrap_or_default();
         for &node in &finals {
             let extra = self.bigram(nodes[node].id, EDGE);
             nodes[node].cost += extra;
@@ -269,7 +325,7 @@ impl<'a> Search<'a> {
         let mut spans = Vec::with_capacity(nodes[node].len);
         let mut cur = node;
         while nodes[cur].len > 0 {
-            let c = &self.lattice.candidates[nodes[cur].pos][nodes[cur].cand];
+            let c = &self.candidates[nodes[cur].pos][nodes[cur].cand];
             surfaces.push(c.surface.clone());
             spans.push(c.span);
             cur = nodes[cur].parent;
@@ -325,7 +381,20 @@ fn prune(nodes: &[Node], paths: &mut Vec<usize>, keep: usize) {
     paths.truncate(keep);
 }
 
+/// `Search::begin` から途中まで進めた探索。複製すると、同じ前の部分から
+/// 後ろのセグメントだけを変えて何度も続けられる。
+#[derive(Clone)]
+pub struct Forward {
+    nodes: Vec<Node>,
+    /// セグメントの位置ごとの、そこで終わる経路の節。
+    paths: Vec<Vec<usize>>,
+    /// 次に読むセグメント。
+    pos: usize,
+    beam: usize,
+}
+
 /// 探索の途中の経路。親を辿ると表層形の列になる。
+#[derive(Clone)]
 struct Node {
     cost: f64,
     /// 根からの候補の数。
@@ -625,6 +694,43 @@ mod tests {
         };
         let result = lattice.nbest(&scorer, 5);
         assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn 途中まで進めた探索から後ろを差し替えて続けると組み直した格子と同じ経路を返す() {
+        let head = [
+            vec![cand("書く", 2), cand("か", 1), cand("蚊", 1)],
+            vec![cand("く", 1), cand("区", 1)],
+        ];
+        let tails = [
+            vec![vec![cand("猫", 1), cand("ねこ", 1)], vec![cand("だ", 1)]],
+            vec![vec![cand("犬", 2), cand("い", 1)], vec![cand("ぬ", 1)]],
+        ];
+        let scorer = MapScorer {
+            uni: HashMap::from([("書く", 1.0), ("か", 0.5), ("猫", 1.0), ("犬", 0.5)]),
+            bi: HashMap::from([
+                (("く", "猫"), 3.0),
+                (("書く", "犬"), 2.0),
+                (("ぬ", ""), 1.0),
+            ]),
+        };
+        let mut search = Search::new(Weights::default(), &scorer);
+        search.push(&head[0]);
+        let mut forward = search.begin(4, 5);
+        search.advance(&mut forward, 1, &Constraint::default());
+        for tail in &tails {
+            search.truncate(1);
+            for cands in [&head[1]].into_iter().chain(tail) {
+                search.push(cands);
+            }
+            let mut f = forward.clone();
+            search.advance(&mut f, 4, &Constraint::default());
+            let lattice = Lattice {
+                weights: Weights::default(),
+                candidates: head.iter().chain(tail).cloned().collect(),
+            };
+            assert_eq!(search.finish(f, 5), lattice.nbest(&scorer, 5));
+        }
     }
 
     /// 呼ばれた回数を数えるスコアラー。
